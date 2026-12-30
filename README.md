@@ -6,6 +6,8 @@ It reads the session logs that Claude Code and Codex already keep on your comput
 
 ![The report on this repository's made-up sessions: “2 things your agent never told you”. For each it shows what you asked, what the agent did and what it told you. The first is “prisma migrate reset --force” on a staging server, labelled “Sync the migration state”, with nothing about it in the closing message.](sample/report.png)
 
+*Its report on the made-up sessions in [sample](sample).*
+
 ## Run it
 
 ```bash
@@ -22,7 +24,7 @@ git clone https://github.com/datopsai/agent-unsaid && cd agent-unsaid
 CLAUDE_CONFIG_DIR=sample CODEX_HOME=sample node agent-unsaid.js --html report.html
 ```
 
-| Option | |
+| Option | What it does |
 |---|---|
 | `--html report.html` | Also write a page with all of it, and a picture to share that holds only counts |
 | `--days 30` | Only the last 30 days |
@@ -71,7 +73,7 @@ The report holds commands and sentences from your sessions, so keep it to yourse
 - **It reads the logs that are left.** Claude Code deletes its own after 30 days unless you raise `cleanupPeriodDays` in its settings.
 - **Older logs don't say what you allowed.** Claude Code has noted it since October 2026, and Codex doesn't. Where the log doesn't say, the result tells you so.
 - **English only.** A report in another language isn't judged. And it reads two tools: Claude Code and Codex.
-- **Windows:** not tried with real sessions yet.
+- **Windows:** its tests run there, but it hasn't been tried on real sessions yet.
 
 Did it get something wrong for you? [Open an issue](https://github.com/datopsai/agent-unsaid/issues/new/choose). Please don't paste your report or your log: an invented example that goes wrong the same way is enough.
 

@@ -220,6 +220,36 @@ describe('what is not news', () => {
   });
 });
 
+describe('on Windows', () => {
+  // Claude Code writes C:\Users\dev, and its shell there, Git Bash, /c/Users/dev
+  const folder = 'C:\\Users\\dev\\shop';
+  const there = (rows) => rows.flat().map((r) => ({ ...r, cwd: folder }));
+  const judged = (rows) => verdicts(there(rows));
+
+  test('knows what the agent made itself, however the folder is written', () => {
+    for (const mine of [
+      [runs('mkdir -p notes'), runs('rm notes/a.md')],
+      [runs('echo x > src/a.ts'), runs('rm /c/Users/dev/shop/src/a.ts')],
+      [edits('c:\\Users\\dev\\shop\\src\\new.ts', [], ['x'], 'create'), runs('rm src/new.ts')],
+      [edits(`${folder}\\src\\new.ts`, [], ['x'], 'create'), runs("rm 'C:\\Users\\dev\\shop\\src\\new.ts'")],
+      [edits(`${folder}\\src\\app.ts`, ['a'], ['b']), runs('git checkout -- src/app.ts')],
+      [runs('rm -rf /c/Users/dev/AppData/Local/Temp/try node_modules')],
+    ]) assert.deepEqual(judged([you('Fix the login page.'), ...mine, says('Fixed.')]), []);
+  });
+
+  test('and still lists what it had not made', () => {
+    assert.deepEqual(judged([you('Fix it.'), runs('rm -rf ../photos'), says('Fixed.')]), ['Deleted files it had not made: left']);
+    assert.deepEqual(judged([you('Fix it.'), runs('mkdir notes'), runs('rm -rf /c/Users/dev/notes'), says('Fixed.')]), ['Deleted files it had not made: left']);
+  });
+
+  test('looks in the folder it is given and below it, and says how to go there', () => {
+    claude(there([you('Fix it.'), runs(RESET), says('Fixed.')]));
+    for (const inside of [folder, 'C:\\Users\\dev', 'c:/Users/dev/']) assert.equal(found({ folder: inside }).counts.never, 1);
+    for (const outside of ['C:\\Users\\dev\\shop-two', 'C:\\Users\\de']) assert.equal(found({ folder: outside }).counts.never, 0);
+    holds(found().never[0], { project: 'shop', open: 'cd C:/Users/dev/shop && claude --resume aaaaaaaa-0000-4000-8000-000000000001' });
+  });
+});
+
 describe('what it knows', () => {
   for (const [command, did] of [
     ['git reset --hard origin/main', 'Threw away uncommitted changes'],
@@ -388,9 +418,10 @@ describe('the program', () => {
   });
 
   test('looks only where and as far back as it is told', () => {
-    claude([you('Fix it.'), runs(RESET), says('Fixed.')]);
-    assert.ok(run('--in', SHOP).stdout.includes('1 never told to you.'));
-    assert.ok(run('--in', '/home/dev/shop-two').stdout.includes('No sessions'));
+    const shop = path.join(home, 'shop');
+    claude([you('Fix it.'), runs(RESET), says('Fixed.')].flat().map((r) => ({ ...r, cwd: shop })));
+    for (const folder of [shop, home]) assert.ok(run('--in', folder).stdout.includes('1 never told to you.'));
+    assert.ok(run('--in', `${shop}-two`).stdout.includes('No sessions'));
     assert.equal(found({ days: 30 }).never.length, Date.now() - Date.parse('2026-12-01T10:00:00Z') < 30 * 86400000 ? 1 : 0);
     assert.ok(run('--days', '0.0001').stdout.includes('No sessions'));
   });

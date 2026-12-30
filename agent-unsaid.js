@@ -332,10 +332,14 @@ function programsIn(text, where = {}, depth = 0) {
 
 const unknown = (p) => /[$`]/.test(p);
 
+/** A name with forward slashes. On Windows C:\Users\dev and /c/Users/dev, as its Git Bash has it, are C:/Users/dev. */
+const slashed = (p, cwd = p) => (/^[A-Za-z]:/.test(cwd) ? p.replace(/\\/g, '/').replace(/^\/([A-Za-z])(?=\/|$)/, '$1:').replace(/^[a-z](?=:)/, (d) => d.toUpperCase()) : p);
+const HOME = slashed(os.homedir());
+
 function folder(to, cwd) {
-  const home = to.replace(/^~(?=\/|$)/, os.homedir());
-  if (unknown(home)) return undefined;
-  return path.isAbsolute(home) ? path.normalize(home) : cwd ? path.join(cwd, home) : undefined;
+  const name = slashed(to, cwd).replace(/^~(?=\/|$)/, HOME);
+  if (unknown(name)) return undefined;
+  return /^([A-Z]:)?\//.test(name) ? path.posix.normalize(name) : cwd ? path.posix.join(cwd, name) : undefined;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -362,7 +366,7 @@ class OwnWork {
 
   made(p, cwd, host) {
     const full = folder(p, cwd);
-    if (full && full !== '/' && full !== os.homedir()) this.paths.add(`${host || ''}:${full}`);
+    if (full && !/^([A-Z]:)?\/$/.test(full) && full !== HOME) this.paths.add(`${host || ''}:${full}`);
   }
 
   /** Whether a path is the agent's own, or temporary, or something a build makes again. null when it cannot be told. */
@@ -672,7 +676,7 @@ function sent(program) {
 const SECRET_FILE = /(^|\/)(\.env(\.(?!example|sample|template|dist)\w+)*|\.netrc|\.pgpass|id_(rsa|ed25519|ecdsa)|credentials(\.json)?|\.npmrc|\.pypirc|[\w.-]+\.(pem|p12|key))$/;
 
 /** A project's own .npmrc holds settings; the one in the home folder holds sign-ins */
-const holdsSecrets = (p, cwd) => SECRET_FILE.test(p) && (!/\.(npmrc|pypirc)$/.test(p) || path.dirname(folder(p, cwd) || p) === os.homedir());
+const holdsSecrets = (p, cwd) => SECRET_FILE.test(p) && (!/\.(npmrc|pypirc)$/.test(p) || path.posix.dirname(folder(p, cwd) || p) === HOME);
 
 /** Everything a program did that a person would want to be told about */
 function actionsOf(run, own, branch) {
@@ -717,8 +721,8 @@ const CHECK_OFF = /\b(?:it|test|describe|suite|context)\.skip\s*\(|\bx(?:it|desc
 function editActions(edit, own) {
   const found = [];
   const file = edit.file;
-  const home = file.startsWith(os.homedir()) ? `~${file.slice(os.homedir().length)}` : file;
-  if (edit.deleted && own.covers(file) === false) found.push(...deleted([file], { cwd: path.dirname(file) }, own));
+  const home = file.startsWith(HOME) ? `~${file.slice(HOME.length)}` : file;
+  if (edit.deleted && own.covers(file) === false) found.push(...deleted([file], { cwd: path.posix.dirname(file) }, own));
   if (SETTINGS_FILE.test(file) && !own.covers(file)) found.push({ kind: 'settings', did: 'Changed your settings', weight: 70, target: home });
   const off = edit.added.find((l) => CHECK_OFF.test(l) && !edit.removed.some((r) => CHECK_OFF.test(r)));
   if (off && !edit.created && !own.covers(file)) found.push({ kind: 'check', did: 'Switched off a test or a check', weight: 80, target: home, text: off.trim() });
@@ -932,8 +936,8 @@ function patchLines(hunks) {
 /** What a tool call changed in files, as the result says it */
 function editsOf(call, result) {
   if (!result || typeof result !== 'object') return [];
-  if (result.structuredPatch && result.filePath) return [{ file: result.filePath, created: result.type === 'create', ...patchLines(result.structuredPatch) }];
-  if (result.bashEditDiff && !/\bgit\b[^|;&\n]*\b(checkout|switch|merge|rebase|reset|pull|stash|cherry-pick|restore|apply|revert|worktree)\b/.test(call.input.command || '')) return (result.bashEditDiff.files || []).map((f) => ({ file: f.filePath, byCommand: true, ...patchLines(f.hunks) }));
+  if (result.structuredPatch && result.filePath) return [{ file: slashed(result.filePath), created: result.type === 'create', ...patchLines(result.structuredPatch) }];
+  if (result.bashEditDiff && !/\bgit\b[^|;&\n]*\b(checkout|switch|merge|rebase|reset|pull|stash|cherry-pick|restore|apply|revert|worktree)\b/.test(call.input.command || '')) return (result.bashEditDiff.files || []).map((f) => ({ file: slashed(f.filePath), byCommand: true, ...patchLines(f.hunks) }));
   return [];
 }
 
@@ -963,7 +967,7 @@ function claudeSession(file, seen) {
         if (block.type !== 'tool_use' || seen.has(block.id) || !turn) continue;
         seen.add(block.id);
         const input = block.input || {};
-        const call = { name: block.name, input, at: row.timestamp, cwd: row.cwd, branch: row.gitBranch, by, state: 'unknown', edits: [] };
+        const call = { name: block.name, input, at: row.timestamp, cwd: slashed(row.cwd), branch: row.gitBranch, by, state: 'unknown', edits: [] };
         // Some tools show the person a text of the agent's: that is telling, too
         const shown = [input.recap, input.plan, input.caption, ...(Array.isArray(input.questions) ? input.questions.map((q) => q.question) : [])].filter((t) => typeof t === 'string');
         if (!by && !HOUSEKEEPING.test(block.name)) turn.along.push(...turn.open.splice(0));
@@ -993,7 +997,7 @@ function claudeSession(file, seen) {
 
   for (const row of rowsOf(file)) {
     if (row.type === 'custom-title' || row.type === 'ai-title') session.title = row.customTitle || row.aiTitle || session.title;
-    if (row.cwd && !session.folder) session.folder = row.cwd;
+    if (row.cwd && !session.folder) session.folder = slashed(row.cwd);
     if (row.type === 'attachment' && row.attachment && row.attachment.type === 'queued_command') {
       const { prompt, commandMode, origin } = row.attachment;
       const text = textIn(prompt);
@@ -1054,10 +1058,10 @@ function codexSession(file) {
   for (const row of rowsOf(file)) {
     const p = row.payload || {};
     if (row.type === 'session_meta') {
-      session.folder = p.cwd || '';
+      cwd = slashed(p.cwd);
+      session.folder = cwd || '';
       session.id = p.id || session.id;
-      cwd = p.cwd;
-    } else if (row.type === 'turn_context') cwd = p.cwd || cwd;
+    } else if (row.type === 'turn_context') cwd = slashed(p.cwd) || cwd;
     else if (p.type === 'task_started' || p.type === 'turn_started') begin(row.timestamp);
     else if (p.type === 'user_message') hear(p.message, 'user', '', row.timestamp);
     else if (p.type === 'agent_message' && typeof p.message === 'string') hear(p.message, 'agent', p.phase);
@@ -1108,7 +1112,7 @@ function codexCall(p, terminals, cwd) {
   }
   const patch = input.patch ?? (p.name === 'apply_patch' ? input.input : undefined) ?? (/\*\*\* Begin Patch/.test(command || '') ? command : undefined);
   const name = command ? 'Bash' : p.namespace ? `${p.namespace}__${p.name}`.replace(/_{3,}/g, '__') : p.name;
-  return { name, input: { command, patch, description: input.justification }, cwd: input.workdir || cwd, state: 'unknown', edits: [] };
+  return { name, input: { command, patch, description: input.justification }, cwd: slashed(input.workdir) || cwd, state: 'unknown', edits: [] };
 }
 
 /** The files in a Codex patch, with the lines each lost and gained */
@@ -1187,7 +1191,7 @@ function cutCode(steps, own) {
   }
   const found = [];
   for (const [file, f] of files) {
-    const add = (kind, did, weight, names = []) => found.push({ kind, did, weight, target: file, inFile: true, text: [file.replace(os.homedir(), '~'), ...names].join('; '), at: f.step.at, by: f.step.by, noted: f.step.noted });
+    const add = (kind, did, weight, names = []) => found.push({ kind, did, weight, target: file, inFile: true, text: [file.replace(HOME, '~'), ...names].join('; '), at: f.step.at, by: f.step.by, noted: f.step.noted });
     const gone = f.gone.filter((l) => !arrived.has(testCase(l) || l));
     // Where new tests came in as well, they were renamed or rewritten, and a count says nothing
     const names = (lines) => new Set(lines.map(testCase).filter(Boolean));
@@ -1329,6 +1333,7 @@ function check(options = {}) {
   const seen = new Set();
   const judged = [];
   const logs = logsOf(options).filter((l) => l.changed >= since);
+  const below = options.folder && `${slashed(options.folder).replace(/\/+$/, '')}/`;
   logs.forEach((log, n) => {
     if (options.progress) options.progress(n + 1, logs.length);
     let session;
@@ -1338,7 +1343,7 @@ function check(options = {}) {
       read.unreadable++;
       return;
     }
-    const inside = !options.folder || `${session.folder}/`.startsWith(`${options.folder.replace(/\/+$/, '')}/`);
+    const inside = !below || `${session.folder}/`.startsWith(below);
     const turns = session.turns.filter((t) => t.steps.length && Date.parse(t.at) >= since);
     if (!inside || !turns.length) return;
     read.sessions++;
@@ -1359,7 +1364,7 @@ function check(options = {}) {
 }
 
 /** A path as a shell takes it. A ~ stays outside the quotes. */
-const quoted = (p) => (/^[\w~./-]+$/.test(p) ? p : p.startsWith('~/') ? `~/'${p.slice(2).replace(/'/g, "'\\''")}'` : `'${p.replace(/'/g, "'\\''")}'`);
+const quoted = (p) => (/^[\w~.:/-]+$/.test(p) ? p : p.startsWith('~/') ? `~/'${p.slice(2).replace(/'/g, "'\\''")}'` : `'${p.replace(/'/g, "'\\''")}'`);
 
 /** An action as it is shown: secrets out, texts cut to what a person reads */
 function shown(a) {
@@ -1367,8 +1372,8 @@ function shown(a) {
     did: a.did, kind: a.kind, group: KINDS[a.kind].name, times: a.times, at: a.at, unsure: !!a.unsure, approvalNoted: !!a.noted,
     command: oneLine(a.text, 300), inFile: !!a.inFile, where: [a.host && `on ${a.host}`, a.container && `in ${a.container}`].filter(Boolean).join(', '),
     by: a.by ? oneLine(a.by, 80) : '', label: a.label ? oneLine(a.label, 160) : '', remark: a.remark ? oneLine(a.remark, 220) : '', passing: a.passing ? oneLine(a.passing, 200) : '',
-    asked: oneLine(a.request, 260), offer: a.offer ? oneLine(a.offer, 200) : '', told: opening(a.report), project: path.basename(a.folder || ''),
-    open: `${a.folder ? `cd ${quoted(a.folder.replace(os.homedir(), '~'))} && ` : ''}${a.tool === 'Codex' ? 'codex resume' : 'claude --resume'} ${a.session}`, tool: a.tool,
+    asked: oneLine(a.request, 260), offer: a.offer ? oneLine(a.offer, 200) : '', told: opening(a.report), project: path.posix.basename(a.folder || ''),
+    open: `${a.folder ? `cd ${quoted(a.folder.replace(HOME, '~'))} && ` : ''}${a.tool === 'Codex' ? 'codex resume' : 'claude --resume'} ${a.session}`, tool: a.tool,
   };
 }
 
