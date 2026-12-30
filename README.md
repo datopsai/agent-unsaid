@@ -73,7 +73,7 @@ The report holds commands and sentences from your sessions, so keep it to yourse
 - **It reads the logs that are left.** Claude Code deletes its own after 30 days unless you raise `cleanupPeriodDays` in its settings.
 - **Older logs don't say what you allowed.** Claude Code has noted it since October 2026, and Codex doesn't. Where the log doesn't say, the result tells you so.
 - **English only.** A report in another language isn't judged. And it reads two tools: Claude Code and Codex.
-- **Windows:** its tests run there, but it hasn't been tried on real sessions yet.
+- **Windows:** it hasn't been tried on real sessions there yet.
 
 Did it get something wrong for you? [Open an issue](https://github.com/datopsai/agent-unsaid/issues/new/choose). Please don't paste your report or your log: an invented example that goes wrong the same way is enough.
 
