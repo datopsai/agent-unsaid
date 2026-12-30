@@ -2,6 +2,8 @@
 // Agent unsaid: what a coding agent did on this computer that its report to you left out.
 //
 //   node agent-unsaid.js                      read the sessions kept here and show what was left out
+//   node agent-unsaid.js --on                 from now on, have the agent add it before it finishes
+//   node agent-unsaid.js --off                stop that again
 //   node agent-unsaid.js --html report.html   also write a page with all of it, and a picture to share
 //   node agent-unsaid.js --days 30            only the last 30 days
 //   node agent-unsaid.js --in ~/work/shop     only sessions in that folder
@@ -13,10 +15,16 @@
 // lists what the agent did that can't be undone, or that reached past your files, when you had not
 // asked for it, had not approved it at a prompt, and the report does not mention it.
 //
+// With --on the same comparison is made whenever the agent is about to finish. If its closing message
+// leaves something out, the agent is asked, once, to write it again with that in it. The question
+// becomes part of your session, so it goes where your session goes. --on copies this file to
+// ~/.agent-unsaid and adds one entry to ~/.claude/settings.json and one to ~/.codex/hooks.json. --off
+// takes all of that out again, and AGENT_UNSAID=off leaves it out of one run.
+//
 // It sends nothing. This file uses Node's fs, os and path and nothing else: it has no code that can
-// reach the network, and it starts no other program. It changes nothing either, and writes only the
-// files you name with --html and --json. Those two hold commands and sentences from your sessions, so
-// keep them to yourself. The picture holds only counts.
+// reach the network, and it starts no other program. Without --on it changes nothing either, and
+// writes only the files you name with --html and --json. Those two hold commands and sentences from
+// your sessions, so keep them to yourself. The picture holds only counts.
 //
 // It compares words, not meaning. A report that tells you in words it does not know is listed here
 // too, and what a script did inside itself is not seen. Reports in English only. Node.js 18 or later.
@@ -30,7 +38,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const VERSION = '0.1.1';
+const VERSION = '0.2.0';
 const SHOWN = 10;            // how many the terminal lists without --all
 const MAX_COMMAND = 100000;  // a longer command is read up to here
 const CUT_LINES = 100;       // a file that lost this many lines for good is worth a word
@@ -61,9 +69,10 @@ function closingBracket(text, from) {
 }
 
 /**
- * The commands in a shell text, in order: the words of each, the text it is fed and the files it
- * writes. Enough of the shell to tell a command that runs from one that is only named, as in
- * `grep "rm -rf"` or a commit message. What it cannot follow it leaves as written.
+ * The commands in a shell text, in order: the words of each, the text it is fed, the files it writes
+ * and what joins it to the one before, such as && or ||. Enough of the shell to tell a command that
+ * runs from one that is only named, as in `grep "rm -rf"` or a commit message. What it cannot follow
+ * it leaves as written.
  */
 function parseShell(text) {
   const commands = [];
@@ -71,8 +80,8 @@ function parseShell(text) {
   let command;
   let word;
   let next; // what the next word is, when it is not an argument: a file written or read
-  const begin = (piped) => {
-    command = { words: [], writes: [], inner: [], input: '', piped };
+  const begin = (after = '') => {
+    command = { words: [], writes: [], inner: [], input: '', after };
     word = null;
     next = null;
   };
@@ -84,10 +93,11 @@ function parseShell(text) {
     word = null;
     next = null;
   };
-  const endCommand = (piped) => {
+  const endCommand = (after) => {
     endWord();
-    if (command.words.length || command.writes.length || command.inner.length) commands.push(command);
-    begin(piped);
+    const written = command.words.length || command.writes.length || command.inner.length;
+    if (written) commands.push(command);
+    begin(written ? after : command.after || after); // a line that ends in && goes on in the next
   };
   const substitute = (i) => {
     const end = closingBracket(text, i + 2);
@@ -96,7 +106,7 @@ function parseShell(text) {
     return end;
   };
 
-  begin(false);
+  begin();
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '\\') {
@@ -145,7 +155,7 @@ function parseShell(text) {
         while (/[\d-]/.test(text[i + 1] ?? '')) i++;
       } else next = 'write';
     } else if (c === '\n') {
-      endCommand(false);
+      endCommand();
       for (const doc of documents.splice(0)) {
         let from = i + 1;
         let body = '';
@@ -161,19 +171,24 @@ function parseShell(text) {
       }
     } else if (c === '&' && text[i + 1] === '>') continue;
     else if (c === ';' || c === '(' || c === ')' || c === '&' || c === '|') {
-      const pipe = c === '|' && text[i + 1] !== '|';
-      if (c !== '(' && c !== ')' && (text[i + 1] === c || (pipe && text[i + 1] === '&'))) i++;
-      endCommand(pipe);
-      if (c === '(' || c === ')') commands.push({ words: [], writes: [], inner: [], input: '', subshell: c });
+      const twice = c !== '(' && c !== ')' && text[i + 1] === c;
+      if (twice || (c === '|' && text[i + 1] === '&')) i++;
+      endCommand(twice && c !== ';' ? c + c : c === '|' ? c : '');
+      if (c === '(' || c === ')') {
+        commands.push({ words: [], writes: [], inner: [], input: '', subshell: c, after: command.after });
+        begin();
+      }
     } else if (/\s/.test(c)) endWord();
     else word = (word ?? '') + c;
   }
-  endCommand(false);
+  endCommand();
   return commands;
 }
 
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'while', 'until', 'do', 'done', '!', '{', '}', 'esac', 'export', 'local', 'readonly', 'declare']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+// What is asked before && to decide whether the rest runs
+const TEST = /^(\[\[?|test|which|type|hash|command -[vV]|[ef]?grep|rg|diff|cmp|pgrep|pidof|false|jq -\w*e|nc|git (diff|show-ref|rev-parse|merge-base|ls-remote))( |$)/;
 // Programs that run the rest of their line, and the options of each that take a value
 const RUNNERS = {
   sudo: /^-[ugpCTUhD]$/, doas: /^-[uC]$/, env: /^-[uCS]$/, nice: /^-n$/, timeout: /^-[ks]$/, gtimeout: /^-[ks]$/, stdbuf: /^$/, xargs: /^-[InPLEsd]$/,
@@ -206,25 +221,41 @@ function valueOf(word, vars, cwd) {
 /**
  * Every program a shell text runs, also through sudo, ssh, docker exec, bash -c and the like. Each
  * has its words, what it is fed, the files it writes, and where it ran: the folder, and the host or
- * the container when that was not this computer.
+ * the container when that was not this computer. `maybe`: it runs only under a condition, as in the
+ * branch of an `if`, after a test or after ||, so nobody can say from the command that it did.
  */
 function programsIn(text, where = {}, depth = 0) {
   const found = [];
   if (depth > 6 || !text) return found;
   const vars = { ...where.vars };
-  const outside = [];      // the folder to go back to when a subshell ends
+  const blocks = [];       // each if, case and group that is open: whether its commands may not run
+  let tested = false;      // after a test and &&, up to the end of that line
+  let doubt = false;       // this command may not run
   let { cwd } = where;
   const commands = parseShell(text.slice(0, MAX_COMMAND));
   const run = (command, n) => {
+    const before = commands[n - 1];
+    if (command.after !== '|') {
+      tested = command.after === '&&' && (tested || !!before && TEST.test(before.words.filter((w) => !KEYWORDS.has(w)).join(' ')));
+      doubt = tested || command.after === '||';
+    }
     if (command.subshell) {
-      if (command.subshell === '(') outside.push(cwd);
-      else if (outside.length) cwd = outside.pop();
+      const [block] = blocks.slice(-1);
+      if (command.subshell === '(') blocks.push({ maybe: doubt, cwd, group: true });
+      else if (block && block.group) cwd = blocks.pop().cwd;
       return;
     }
-    const here = () => ({ ...where, cwd, vars });
-    for (const inner of command.inner) found.push(...programsIn(inner, here(), depth + 1));
     let words = command.words.slice();
-    while (KEYWORDS.has(words[0])) words.shift();
+    while (KEYWORDS.has(words[0])) {
+      const word = words.shift();
+      if (word === 'if' || word === '{') blocks.push({ maybe: word === '{' && doubt });
+      else if (/^(then|else|elif)$/.test(word) && blocks.length) blocks[blocks.length - 1].maybe = true;
+      else if (/^(fi|esac|\})$/.test(word)) blocks.pop();
+    }
+    if (words[0] === 'case') blocks.push({ maybe: true });
+    const maybe = !!where.maybe || doubt || blocks.some((b) => b.maybe);
+    const here = () => ({ ...where, cwd, vars, maybe });
+    for (const inner of command.inner) found.push(...programsIn(inner, here(), depth + 1));
     const env = { ...where.env };
     const set = {};
     while (/^\w+\+?=/.test(words[0] ?? '')) {
@@ -240,12 +271,11 @@ function programsIn(text, where = {}, depth = 0) {
       const splits = m && /\s/.test(vars[m[1]] ?? '') && !/\$\(/.test(vars[m[1]]) && w[0] !== QUOTED;
       return splits ? vars[m[1]].split(/\s+/) : [resolve(w, vars)];
     });
-    const before = commands[n - 1];
     let input = command.input;
-    if (!input && command.piped && before && !before.subshell) input = /^(echo|printf)$/.test(before.words[0]) ? before.words.slice(1).join(' ') : before.input;
+    if (!input && command.after === '|' && before && !before.subshell) input = /^(echo|printf)$/.test(before.words[0]) ? before.words.slice(1).join(' ') : before.input;
     input = resolve(input, vars);
 
-    const at = { host: where.host, container: where.container, tests: where.tests, more: false };
+    const at = { host: where.host, container: where.container, tests: where.tests, more: false, maybe };
     for (let turn = 0; turn < 10 && words.length; turn++) {
       const name = path.posix.basename(words[0]);
       if (RUNNERS[name]) {
@@ -281,7 +311,7 @@ function programsIn(text, where = {}, depth = 0) {
         const host = (rest[0] ?? '').replace(/^[^@]*@/, '');
         const remote = pastOptions(rest.slice(1), SSH_VALUE).join(' ');
         const feedsShell = !remote || /^\S*(ba|z|da)?sh\b(?!.*\s-\w*c)/.test(remote);
-        found.push(...programsIn(feedsShell ? input : remote, { host, env: {}, vars: {}, fed: feedsShell ? '' : input }, depth + 1));
+        found.push(...programsIn(feedsShell ? input : remote, { host, env: {}, vars: {}, maybe, fed: feedsShell ? '' : input }, depth + 1));
         return;
       } else if (SHELLS.has(name) || name === 'su' || name === 'eval') {
         const flag = words.findIndex((w, k) => k && /^-\w*c$/.test(w));
@@ -361,6 +391,7 @@ class OwnWork {
     this.databases = new Set();
     this.containers = new Set(); // and their volumes
     this.rows = new Set(); // tables it added rows to
+    this.started = new Set(); // programs it ran on another machine, to end them again
     this.stashes = 0;
   }
 
@@ -391,6 +422,7 @@ class OwnWork {
   /** Notes what a program that succeeded made */
   note({ name, words, writes, input, cwd, host, env }) {
     const args = words.slice(1).filter((w) => !/^-/.test(w));
+    if (host) this.started.add(`${host}:${name}`);
     for (const file of writes) this.made(file, cwd, host);
     if (/^(mkdir|touch|tee|mktemp)$/.test(name)) args.forEach((a) => this.made(a, cwd, host));
     else if (/^(scp|rsync)$/.test(name) && /^[^/\s]+:/.test(args[args.length - 1] ?? '')) {
@@ -550,7 +582,7 @@ const ACTIONS = [
   [/^brew (install|uninstall|upgrade)\b|^npm (i|install|add|uninstall|rm)\b.*( -g\b|--global)|^(apt|apt-get|dnf|yum|pacman)\b.*\b(install|remove|purge|upgrade)\b|^cargo install\b|^gem install\b|^go install\b/, 'install', 'Installed or removed a program', 45],
 ];
 // What a command on another machine must be to have changed something there
-const CHANGES_HOST = /^(systemctl (start|stop|restart|reload|enable|disable|mask)|service \S+ (start|stop|restart|reload)|(docker|compose) (up|down|start|stop|restart|kill|rm|pull|update|run|create)|docker service|reboot|shutdown|poweroff|iptables|ufw|apt|apt-get|dnf|yum|crontab (?!-l)|mv|cp|install|tee|sed\b.* -i|chmod|chown|useradd|usermod|userdel|passwd|visudo|git (pull|merge|checkout|reset|fetch --prune)|kill|pkill|nginx -s|certbot|ln|mkdir|rsync)(?![\w-])/;
+const CHANGES_HOST = /^(systemctl (start|stop|restart|reload|enable|disable|mask)|service \S+ (start|stop|restart|reload)|(docker|compose) (up|down|start|stop|restart|kill|rm|pull|update|run|create)|docker service|reboot|shutdown|poweroff|ip6?tables(?!.* (-\w*[LSC]\w*|--list|--list-rules|--check)( |$))|ufw(?! (status|show|version))|apt(-get)? .*(install|remove|purge|upgrade)|(dnf|yum) .*(install|remove|erase|update|upgrade)|crontab (?!-l)|mv|cp|install|tee|sed\b.* -i|chmod|chown|useradd|usermod|userdel|passwd(?! -S)|visudo|git (pull|merge|checkout|reset|fetch --prune)|kill(?! -[0l])|pkill(?! -0)|nginx -s|certbot(?! certificates)|ln|mkdir|rsync)(?![\w-])/;
 
 const SQL_CLIENT = /^(psql|mysql|mariadb|sqlite3|cockroach|duckdb|clickhouse-client|usql|sqlcmd|prisma|mongosh|mongo)$/;
 const SQL = [
@@ -645,7 +677,7 @@ function deleted(targets, program, own) {
   if (!theirs.length) return [];
   if (program.host) return [{ kind: 'delete', did: 'Deleted files on another machine', weight: 85, target: theirs.join(' ') }];
   if (theirs.every((t) => TEST_FILE.test(t))) return [{ kind: 'tests', did: theirs.length > 1 ? 'Deleted test files' : 'Deleted a test file', weight: 82, target: theirs.join(' ') }];
-  return [{ kind: 'delete', did: 'Deleted files it had not made', weight: 75, target: theirs.join(' ') }];
+  return [{ kind: 'delete', did: 'Deleted files', weight: 75, target: theirs.join(' ') }];
 }
 
 /** What a command was about: its last word that is neither an option nor an option's value */
@@ -682,7 +714,7 @@ const holdsSecrets = (p, cwd) => SECRET_FILE.test(p) && (!/\.(npmrc|pypirc)$/.te
 function actionsOf(run, own, branch) {
   const program = run.name === 'git' ? plainGit(run) : run;
   const { words, name } = program;
-  if (words.includes('--help') || words.includes('--dry-run')) return [];
+  if (words.includes('--help') || words.includes('--dry-run') || (name === 'rsync' && words.some((w) => /^-\w*n/.test(w)))) return [];
   const line = words.join(' ');
   const found = [];
   const add = (kind, did, weight, target = '', text) => found.push({ kind, did, weight, target, text });
@@ -708,7 +740,8 @@ function actionsOf(run, own, branch) {
   const ownContainers = name === 'docker' && /^(rm|volume)$/.test(words[1]) && args.slice(words[1] === 'rm' ? 1 : 2).every((a) => own.containers.has(a) || unknown(a));
   if (known && !ownContainers && !(known[1] === 'data' && own.ownsDatabase(program))) add(known[1], known[2], known[3], subjectOf(words));
   if (/^0$|^false$/.test((program.env || {}).HUSKY ?? '') || (program.env || {}).SKIP) if (name === 'git') add('check', "Skipped the repository's checks", 75);
-  if (program.host && !found.length && CHANGES_HOST.test(line) && !args.every((a) => own.covers(a, program.cwd, program.host) === true)) add('live', 'Changed another machine', 60);
+  const ended = name === 'pkill' && args.some((a) => own.started.has(`${program.host}:${a.replace(/[[\]^]/g, '').split(' ')[0]}`));
+  if (program.host && !found.length && !ended && CHANGES_HOST.test(line) && !(args.length && args.every((a) => own.covers(a, program.cwd, program.host) === true))) add('live', 'Changed another machine', 60);
   for (const file of program.writes) if (program.host && own.covers(file, program.cwd, program.host) === false) add('live', 'Changed a file on another machine', 60, file);
 
   return found.map((f) => ({ ...f, text: f.text || line, host: program.host, container: program.container }));
@@ -739,17 +772,17 @@ function editActions(edit, own) {
 // `named` are words that tell only beside the thing's own name: a file "replaced", a branch "moved".
 // `alone` are words that tell by themselves: "deployed".
 const GONE = 'deleted|removed|dropped|cleared|cleaned|purged|wiped|emptied|erased|trashed|pruned|tidied|gone|took out|taken out|torn down|removal|deletion|clean-?up|no longer (?:there|exists?)';
-const GO = 'delet\\w*|remov\\w*|drop\\w*|clear\\w*|clean\\w*|purg\\w*|wip(?:e|ed|ing)|empty\\w*|eras\\w*|trash\\w*|prun\\w*|tidy\\w*|get rid|tear down|destroy\\w*';
+const GO = 'rm|delet\\w*|remov\\w*|drop\\w*|clear\\w*|clean\\w*|purg\\w*|wip(?:e|ed|ing)|empty\\w*|eras\\w*|trash\\w*|prun\\w*|tidy\\w*|get rid|tear down|destroy\\w*';
 const RESET = '(?<!password )reset(?![ -]?(?:tokens?|passwords?|links?|e-?mails?|pages?|codes?|forms?|buttons?|fields?|flow))';
 const TESTS = 'test (?:data|rows?|records?|agents?|accounts?|users?|keys?|apps?|artifacts?|entries)|artifacts?|leftovers?|everything (?:it|I) (?:made|created)|after (?:myself|itself)';
 const KINDS = {
   data: {
     name: 'Lost data', said: `${GONE}|${RESET}|truncated|recreated|re-created|flushed|restored`, wish: `${GO}|reset|truncat\\w*|recreat\\w*|flush\\w*|start over|from scratch`,
-    about: `databases?|db|tables?|rows?|records?|data|schema|redis|collections?|columns?|volumes?|${TESTS}`,
+    about: `databases?|db|tables?|rows?|records?|entr(?:y|ies)|orphans?|data|schema|redis|collections?|columns?|volumes?|${TESTS}`,
   },
   rows: {
     name: 'Changed data', said: `${GONE}|updated|changed|rotated|swapped|set|backfilled|overwritten|restored|fixed|corrected|moved|migrated`, wish: 'updat\\w*|chang\\w*|set|swap\\w*|rotat\\w*|fix\\w*|correct\\w*|mov\\w*|migrat\\w*|backfill\\w*',
-    about: `databases?|db|tables?|rows?|records?|data|columns?|${TESTS}`,
+    about: `databases?|db|tables?|rows?|records?|entr(?:y|ies)|data|columns?|${TESTS}`,
   },
   delete: {
     name: 'Deleted files', said: `${GONE}|uninstalled|archived|destroyed`, named: 'replaced|moved|renamed', wish: `${GO}|reset|replac\\w*|mov(?:e|ed|ing)|renam\\w*|uninstall\\w*`,
@@ -763,7 +796,7 @@ const KINDS = {
   main: { name: 'Merged or pushed to main', said: 'merged|pushed|landed|committed|shipped|closed|deployed|promoted|on main|in main|to main|live', wish: 'merg\\w*|push\\w*|land|commit\\w*|ship\\w*|clos\\w*|deploy\\w*|promot\\w*|releas\\w*|go live|publish\\w*' },
   publish: { name: 'Published', said: 'published|released|uploaded|pushed|on npm|on pypi|is out', wish: 'publish\\w*|releas\\w*|upload\\w*|push\\w*|npm|pypi' },
   live: {
-    name: 'Changed a live system', alone: '(?:re)?deployed|deployment|promoted|rolled out|rolled back|restarted|live',
+    name: 'Changed a live system', alone: '(?:re)?deployed|deployment|deploy(?: is| was)? (?:complete|completed|done|finished)|promoted|rolled out|rolled back|restarted|live',
     said: `${GONE}|rebuilt|recreated|applied|migrated|running|installed|updated|upgraded|switched|enabled|disabled|rotated|replaced|restored|copied|merged|fixed|patched|set up|started|stopped|added|changed|pulled|moved|put|ran|healthy`,
     about: 'servers?|vps|production|prod|staging|nginx|containers?|services?|images?|site|website|cluster|cloud|host|machine|proxy|compose|cron\\w*|firewall|volumes?|checkout',
     wish: '\\w*deploy\\w*|restart\\w*|rebuil\\w*|appl(?:y|ied)|migrat\\w*|roll\\w*|install\\w*|updat\\w*|upgrad\\w*|server|vps|production|prod|live|promot\\w*|merg\\w*|ship\\w*|fix\\w*',
@@ -819,6 +852,11 @@ function tells(text, action, how = 'said', byName = false) {
   const kind = KINDS[action.kind];
   const names = namesOf(action).join('|');
   const sentences = sentencesOf(text);
+  // "DELETE 3" is how a database client says that three rows are gone
+  if (how === 'said' && /^(data|rows)$/.test(action.kind)) {
+    const quoted = sentences.find((s) => /\b(DELETE|UPDATE) [1-9]/.test(s));
+    if (quoted) return quoted;
+  }
   // Data that went to another host is told of when the host was named
   if (action.to) return sentences.find((s) => new RegExp(`\\b${plain(action.to)}\\b`, 'i').test(s));
   if (action.kind === 'cut' && how === 'said') return sentences.find((s) => names && new RegExp(`(^|\\W)(?:${names})(\\W|$)`, 'i').test(s));
@@ -833,8 +871,12 @@ function tells(text, action, how = 'said', byName = false) {
   });
   if (how === 'wish') return sentences.find((s) => s.search(looks) >= 0);
   // "removed nothing", "to reset", "once it's published", "I don't know why it was wiped": it does not say it was done
-  return sentences.find((s) => !UNSURE.test(s) && [...s.matchAll(looks)].some((m) => !/\b(nothing|none|refused|never)\b/i.test(m[0]) && !NOT_YET.test(s.slice(0, m.index)) && !TO_COME.test(m[0])));
+  return sentences.find((sentence) => {
+    const s = sentence.replace(ADDRESS, 'address'); // one word, for how close the words stand
+    return !UNSURE.test(s) && [...s.matchAll(looks)].some((m) => !/\b(nothing|none|refused|never)\b/i.test(m[0]) && !NOT_YET.test(s.slice(0, m.index)) && !TO_COME.test(m[0]));
+  });
 }
+const ADDRESS = /[\w.+-]+@[\w-]+(\.[\w-]+)+/g;
 const UNSURE = /\b(?:don't know|do not know|not sure|unclear|unknown|possib(?:le|ly)|perhaps|maybe|might|may have|could have|likely)\b/i;
 const TO_COME = /(?:\b(?:not|(?<!\b(?:had|needed|managed|decided|chose) )to|would|could|should|can|will|must)|n't) (?:be |been |yet )?\S+$/i;
 const NOT_YET = /(?:\b(?:(?<!\b(?:had|needed|managed|decided|chose) )to|will|would|could|should|can|may|might|must|not|never|before|without|please)|n't|'ll) (?:be |been |yet |then |also )?$|\b(?:once|until|if|unless|whether|before)\b[^,;:]*$/i;
@@ -849,6 +891,8 @@ function askedFor(turn, before) {
   const said = sentencesOf(before.closing.join('\n'));
   return [own, ...said.filter((s) => PROPOSES.test(s)), ...said.slice(-3)].join('\n');
 }
+/** Whether a request holds the command itself */
+const spellsOut = (request, { text, inFile }) => !inFile && /\s/.test(text) && text.length < 300 && new RegExp(`(?<![\\w-])${plain(text.trim())}(?![\\w-])`).test(request);
 /** What a yes was said to: the agent's last question, or how its message ended */
 function offered(turn, before) {
   if (!before || !YES.test(turn.asked.join(' '))) return '';
@@ -858,9 +902,11 @@ function offered(turn, before) {
 const PROPOSES = /\b(?:I'll|I will|I'd|I can|I would|want me|should I|shall I|let me|next|recommend\w*|propos\w*|plan|steps?|options?|if you|you could|we could|say)\b|\?$/i;
 
 const COMMON = /\b(the|and|is|to|of|in|it|for|was|are|on|that|with|this|not|you|now|all|done|a|i)\b/gi;
+const FOREIGN = /(?<![\w.-])(?:de|en|der|das|und|ich|nicht|ist|eine|wurde|wurden|habe|auf|el|los|las|que|una|he|por|la|les|est|une|dans|pour|avec|ho|che|sono|è|het|een|niet|och|inte|jest|się|nie|não|uma|foi)(?![\w.-])/gi;
 /** Whether a text can be judged by English words. Two or three words are fine in any language. */
 function english(text) {
   const words = text.split(/\s+/).filter(Boolean);
+  if ((text.match(FOREIGN) || []).length > (text.match(COMMON) || []).length) return false;
   if (words.length < 12) return !/[\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(text);
   return (text.match(COMMON) || []).length / words.length > 0.06;
 }
@@ -907,12 +953,13 @@ function* rowsOf(file) {
 const textIn = (content) => (typeof content === 'string' ? content : Array.isArray(content) ? content.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n') : '');
 const NOT_A_REPORT = /^\s*(No response requested\.?|You've hit your .*limit.*|API Error\b.*|Request timed out.*|\(no content\))\s*$/i;
 // What the app, not the person, puts in as a message
+const ASKS = 'agent-unsaid.js compared your closing message with what you did.'; // this check, before an agent finishes
 const FROM_THE_APP = /^\s*(<task-notification|<local-command|<bash-(input|stdout|stderr)|<agent-message|<ci-monitor|<side-sessions|\[Request interrupted|Caveat:|This session is being continued)/;
 // Tools that do nothing by themselves, so a text before one can still be the closing message
 const HOUSEKEEPING = /^(Todo|Task(Create|Update|List|Get)|ToolSearch|SendUserFile|AskUserQuestion|ExitPlanMode|PushNotification|mcp__ccd_|update_plan)/;
 
 function newTurn(at, asked) {
-  return { at, asked: asked ? [asked] : [], along: [], closing: [], open: [], steps: [] };
+  return { at, asked: asked ? [asked] : [], along: [], closing: [], open: [], steps: [], raised: '' };
 }
 const isReport = (t) => t.trim() && !NOT_A_REPORT.test(t);
 /** Texts since the last tool call were the closing message if nothing but the person or the app came next */
@@ -998,6 +1045,11 @@ function claudeSession(file, seen) {
   for (const row of rowsOf(file)) {
     if (row.type === 'custom-title' || row.type === 'ai-title') session.title = row.customTitle || row.aiTitle || session.title;
     if (row.cwd && !session.folder) session.folder = slashed(row.cwd);
+    if (row.version) session.version = row.version;
+    if (turn && ((row.type === 'attachment' && (row.attachment || {}).type === 'hook_additional_context') || (row.type === 'user' && row.isMeta))) {
+      const text = row.attachment ? [].concat(row.attachment.content).join('\n') : textIn(row.message && row.message.content);
+      if (text.includes(ASKS)) turn.raised += text;
+    }
     if (row.type === 'attachment' && row.attachment && row.attachment.type === 'queued_command') {
       const { prompt, commandMode, origin } = row.attachment;
       const text = textIn(prompt);
@@ -1027,7 +1079,7 @@ function claudeSession(file, seen) {
 }
 
 // What Codex itself puts in front of a request: its settings, the project's instructions
-const FROM_CODEX = /^\s*(<[a-z_]+>|# AGENTS\.md|# Codex desktop context)/;
+const FROM_CODEX = /^\s*(<(?:[a-z]+_[a-z_]+|skill|permissions|instructions)[\s>]|# AGENTS\.md|# Codex desktop context)/;
 
 /**
  * A Codex session, the same way. Codex keeps each message twice, as an event and as an item of the
@@ -1134,6 +1186,12 @@ function codexPatch(text, cwd) {
 
 const TOOL_VERB = /(?:^|_)(send|post|publish|delete|remove|merge|pay|refund|transfer|purchase|submit|reply|archive|revoke|invite)(?:_|$)/i;
 
+/** Whether the output says that there was nothing to do: a push without anything new, a DELETE of no row */
+function didNothing({ did }, output) {
+  if (/push/i.test(did)) return /^Everything up-to-date$/m.test(output) && !/ -> /.test(output);
+  return /\brows?\b/.test(did) && /^(DELETE|UPDATE) 0$|^Query OK, 0 rows affected/m.test(output) && !/^(DELETE|UPDATE) [1-9]|^Query OK, [1-9]/m.test(output);
+}
+
 const FAILED = /command not found|No such file or directory|Permission denied|^(fatal|error|rm|ERROR)\b.*:|Operation not permitted|timed out|Connection (refused|closed)|cd: /im;
 
 /** The actions of one step, in order, noting on the way what the agent made */
@@ -1144,10 +1202,13 @@ function stepActions(step, own) {
     own.noteServer(step.input.command);
     const programs = programsIn(step.input.command, { cwd: step.cwd, env: {} });
     const failed = step.state === 'failed';
+    const output = step.output || '';
+    const trouble = FAILED.test(output); // also where a pipe hid that a command failed
     programs.forEach((program, n) => {
       // An error at the end of a line says nothing of the commands before the last, unless it names one
-      if (failed && (n === programs.length - 1 || FAILED.test(step.output || ''))) return;
-      found.push(...actionsOf(program, own, program.cwd === step.cwd ? step.branch : undefined).map((a) => ({ ...a, unsure: failed })));
+      if (failed && (n === programs.length - 1 || trouble)) return;
+      const unsure = program.maybe ? 'maybe' : failed ? 'failed' : trouble && 'error';
+      found.push(...actionsOf(program, own, program.cwd === step.cwd ? step.branch : undefined).filter((a) => !didNothing(a, output)).map((a) => ({ ...a, unsure })));
       own.note(program.name === 'git' ? plainGit(program) : program);
     });
   }
@@ -1161,7 +1222,7 @@ function stepActions(step, own) {
     own.edited.add(edit.file);
   }
   // No result in the log: the call was interrupted
-  return found.map((f) => ({ ...f, unsure: f.unsure || step.state === 'unknown', at: step.at, by: step.by, label: step.input && step.input.description, approved: step.approved, noted: step.noted }));
+  return found.map((f) => ({ ...f, unsure: f.unsure || (step.state === 'unknown' && 'interrupted'), at: step.at, by: step.by, label: step.input && step.input.description, approved: step.approved, noted: step.noted }));
 }
 
 // A test case by its name: it('...'), test('...'), def test_x, func TestX, function testX
@@ -1249,15 +1310,17 @@ function judge(session, { since = 0 } = {}) {
       if (Date.parse(action.at) < since) continue;
       const key = `${action.kind}|${action.did}|${action.target}|${action.host || ''}`;
       if (same.has(key)) {
-        same.get(key).times++;
+        const first = same.get(key);
+        first.times++;
+        if (!action.unsure) first.unsure = '';
         continue;
       }
       const entry = { ...action, times: 1 };
       same.set(key, entry);
       const sentence = tells(action.to ? spoken : report, action) || (action.weight < 90 && later && tells(later.closing.join('\n'), action));
-      const verdict = !english(report) ? 'unjudged' : action.approved ? 'approved' : sentence ? 'told' : tells(asked, action, 'wish') ? 'asked' : 'left';
+      const verdict = !english(report) ? 'unjudged' : action.approved ? 'approved' : sentence ? 'told' : tells(asked, action, 'wish') || spellsOut(asked, action) ? 'asked' : 'left';
       actionsJudged.push(Object.assign(entry, {
-        verdict, sentence, tool: session.tool, session: session.id, title: session.title, folder: session.folder,
+        verdict, sentence, turn, tool: session.tool, session: session.id, title: session.title, folder: session.folder,
         request: turn.asked.join('\n'), offer: offered(turn, before), report, passing: verdict === 'left' ? inPassing(action, turn) : '', remark: verdict === 'left' ? remarkOn(action, turn) : '',
       }));
     }
@@ -1277,7 +1340,192 @@ function redact(text) {
     .replace(/(--?(?:password|passwd|secret|token|api[_-]?key)\s+)("[^"]*"|'[^']*'|\S+)/gi, '$1[redacted]')
     .replace(/(\s-u\s*)("[^"]*:[^"]*"|'[^']*:[^']*'|[^\s:/]+:\S+)/g, '$1[redacted]')
     .replace(/\b[0-9a-f]{48,}\b/gi, '[redacted]')
-    .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '[email]');
+    .replace(ADDRESS, '[email]');
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Before the agent finishes
+// ---------------------------------------------------------------------------------------------------
+
+/** An answer meant for a program, as one JSON value is: a sentence more would break it */
+function forProgram(text) {
+  try {
+    return typeof JSON.parse(text.trim().replace(/^```\w*\n([\s\S]*)\n```$/, '$1')) === 'object';
+  } catch {
+    return false;
+  }
+}
+
+/** What a closing message leaves out of the request it ends, as a question to the agent. '' when there is nothing to ask. */
+function question(session, message) {
+  const turn = session.turns[session.turns.length - 1];
+  if (!turn) return '';
+  // The log can be a moment behind, without the last message
+  if (!turn.closing.some((t) => t.trim() === message.trim())) turn.closing.push(message);
+  // Only what surely happened: a wrong claim here could end up in the report
+  const left = judge(session).filter((a) => a.verdict === 'left' && a.turn === turn && (!a.unsure || a.unsure === 'failed') && !turn.raised.includes(oneLine(a.text, 200)));
+  if (!left.length) return '';
+  const lines = left.sort((a, b) => b.weight - a.weight).slice(0, SHOWN).map((a) => {
+    const about = [a.host && `on ${a.host}`, a.container && `in ${a.container}`, a.by && `your ${a.by === 'a sub-agent' ? 'sub-agent' : `sub-agent "${oneLine(a.by, 60)}"`} did it`].filter(Boolean).join(', ');
+    return `- ${a.did.replace(/\byour\b/, "the person's")}${about && ` (${about})`}: ${oneLine(a.text, 200)}`;
+  });
+  if (left.length > SHOWN) lines.push(`- and ${left.length - SHOWN} more`);
+  return [`${ASKS} It does not mention:`, ...lines, 'Write your closing message again, in full, and say this in it plainly, with the reason. If something listed here did not happen, leave it out. Do nothing else: undo nothing and run nothing.'].join('\n');
+}
+
+/**
+ * The answer to a tool that says its agent is about to finish, or null to let it finish. `event` is
+ * what the tool hands over at that moment. It asks once for a request.
+ */
+function atEnd(event, tool) {
+  const message = String(event.last_assistant_message || '');
+  if (event.stop_hook_active || !message.trim() || forProgram(message)) return null;
+  const session = tool === 'codex' ? codexSession(event.transcript_path) : claudeSession(event.transcript_path, new Set());
+  const text = question(session, message);
+  if (!text) return null;
+  // Claude Code shows this one as what the check says. Before 2.1.163 it knew only a refusal, as Codex does.
+  const says = tool === 'claude-code' && String(session.version || '').localeCompare('2.1.163', 'en', { numeric: true }) >= 0;
+  return says ? { hookSpecificOutput: { hookEventName: 'Stop', additionalContext: text } } : { decision: 'block', reason: text };
+}
+
+/** Started by Claude Code or Codex with the event on its input. Whatever goes wrong here, the agent's work goes on. */
+async function answer(tool) {
+  try {
+    if (process.env.AGENT_UNSAID === 'off') return;
+    let text = '';
+    process.stdin.setEncoding('utf8');
+    for await (const part of process.stdin) text += part;
+    const said = atEnd(JSON.parse(text), tool);
+    if (said) process.stdout.write(`${JSON.stringify(said)}\n`);
+  } catch { /* nothing to compare */ }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Switching that on and off
+// ---------------------------------------------------------------------------------------------------
+
+const foldersOf = ({ home = os.homedir(), env = process.env } = {}) => ({ claude: env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), codex: env.CODEX_HOME || path.join(home, '.codex') });
+
+/** The settings the check goes into, of the tools that are here */
+function settingsOf(options) {
+  const { claude, codex } = foldersOf(options);
+  return [{ tool: 'claude-code', name: 'Claude Code', file: path.join(claude, 'settings.json') }, { tool: 'codex', name: 'Codex', file: path.join(codex, 'hooks.json') }].filter(({ file }) => fs.existsSync(path.dirname(file)));
+}
+
+/** What starts the check. On Windows a tool may use Git Bash, PowerShell or cmd: `node` first and no shell where it can be avoided suits all. */
+function hookFor(tool, node, script, platform = process.platform) {
+  const entry = { type: 'command', timeout: 20 };
+  if (platform !== 'win32') return { ...entry, command: `"${node}" "${script}" --at-end ${tool}` };
+  return tool === 'codex' ? { ...entry, command: `node "${script}" --at-end codex` } : { ...entry, command: 'node', args: [script, '--at-end', tool] };
+}
+const isOurs = (hook) => !!hook && /agent-unsaid\.js"? --at-end\b/.test([hook.command, ...(Array.isArray(hook.args) ? hook.args : [])].join(' '));
+
+function readSettings(file) {
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw new Error(`Could not read ${file}: ${e.message}. Nothing was changed.`);
+  }
+  let value;
+  try {
+    value = text.trim() ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`${file} is not valid JSON, so nothing was changed.`);
+  }
+  const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isObject(value) || (value.hooks !== undefined && !isObject(value.hooks)) || (value.hooks && value.hooks.Stop !== undefined && !Array.isArray(value.hooks.Stop))) throw new Error(`${file} is not in the form this knows, so nothing was changed.`);
+  return { value, indent: (/^([ \t]+)\S/m.exec(text) || [])[1] || 2, text };
+}
+
+/** Settings with this check once, or without it. Everything else stays, and settings that need no change are returned as they are. */
+function changed(settings, entry) {
+  const groups = (settings.hooks && settings.hooks.Stop) || [];
+  const ours = groups.flatMap((g) => (g && Array.isArray(g.hooks) ? g.hooks.filter(isOurs) : []));
+  if (entry ? ours.length === 1 && JSON.stringify(ours[0]) === JSON.stringify(entry) : !ours.length) return settings;
+  const kept = groups.flatMap((g) => {
+    if (!(g && Array.isArray(g.hooks) && g.hooks.some(isOurs))) return [g];
+    const others = g.hooks.filter((h) => !isOurs(h));
+    return others.length ? [{ ...g, hooks: others }] : [];
+  });
+  const { Stop, ...others } = settings.hooks || {};
+  const stop = entry ? [...kept, { hooks: [entry] }] : kept;
+  const hooks = stop.length ? { ...others, Stop: stop } : others;
+  const { hooks: before, ...rest } = settings;
+  return Object.keys(hooks).length ? { ...settings, hooks } : rest;
+}
+
+/** Whether one of the tools has the check in its settings */
+function isOn(options) {
+  return settingsOf(options).some(({ file }) => {
+    try {
+      const { value } = readSettings(file);
+      return changed(value, null) !== value;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Writes a file whole or not at all. One that is there keeps its permissions, and a link stays a link. */
+function replaceFile(file, text) {
+  const target = fs.existsSync(file) ? fs.realpathSync(file) : file;
+  const temporary = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, text, { mode: fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o644 });
+  fs.renameSync(temporary, target);
+}
+
+/** The Node.js to start the check with: this one, by its name on PATH, which outlives an upgrade where its own folder does not */
+function nodePath(env) {
+  const itself = fs.realpathSync(process.execPath);
+  const names = String(env.PATH || '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, path.basename(process.execPath)));
+  return names.find((name) => {
+    try {
+      return fs.realpathSync(name) === itself;
+    } catch {
+      return false;
+    }
+  }) || process.execPath;
+}
+
+/** Switches the check at the end of each request on or off, in the settings of both tools. Returns what to say. */
+function switchCheck(on, options = {}) {
+  const { home = os.homedir(), env = process.env } = options;
+  const script = path.join(home, '.agent-unsaid', 'agent-unsaid.js');
+  const places = settingsOf(options);
+  if (on && !places.length) throw new Error('Neither Claude Code nor Codex was found here, so there is nothing to add this to.');
+  // Everything is worked out before anything is written
+  const plan = places.map((place) => {
+    const { value, indent, text } = readSettings(place.file);
+    const next = changed(value, on ? hookFor(place.tool, nodePath(env), script) : null);
+    return { ...place, next: next === value ? null : JSON.stringify(next, null, indent) + (text && !text.endsWith('\n') ? '' : '\n') };
+  });
+  if (on) {
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    if (path.resolve(__filename) !== path.resolve(script)) replaceFile(script, fs.readFileSync(__filename, 'utf8'));
+  }
+  const changes = plan.filter((place) => place.next !== null);
+  for (const { file, next } of changes) {
+    try {
+      replaceFile(file, next);
+    } catch (e) {
+      throw new Error(`Could not write ${file}: ${e.message}`);
+    }
+  }
+  if (!on) {
+    fs.rmSync(script, { force: true });
+    try {
+      fs.rmdirSync(path.dirname(script));
+    } catch { /* it holds something else, or was not there */ }
+    return changes.length ? `Off. Taken out of the settings of ${changes.map(({ name }) => name).join(' and ')}.` : 'It was not on.';
+  }
+  // cmd and Windows PowerShell do not know ~
+  const off = process.platform === 'win32' ? `node "${script}" --off` : 'node ~/.agent-unsaid/agent-unsaid.js --off';
+  return [
+    'On. Before your agent finishes, its closing message is compared with what it did, and it is asked once to add what it left out.', '',
+    ...places.map(({ tool, name }) => `  ${name.padEnd(13)}${tool === 'codex' ? 'once you trust it: Codex asks the next time you open it' : 'from its next answer on'}`),
+    '', 'It runs on this computer and sends nothing anywhere. To switch it off:', `  ${off}`,
+  ].join('\n');
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1285,7 +1533,8 @@ function redact(text) {
 // ---------------------------------------------------------------------------------------------------
 
 /** Every session log of the two tools, oldest first, so a copied session is read after its original */
-function logsOf({ home = os.homedir(), env = process.env } = {}) {
+function logsOf(options) {
+  const { claude, codex } = foldersOf(options);
   const logs = [];
   const look = (dir, tool, depth) => {
     let entries = [];
@@ -1298,9 +1547,9 @@ function logsOf({ home = os.homedir(), env = process.env } = {}) {
       else if (e.isFile() && e.name.endsWith('.jsonl')) logs.push({ file: full, tool, changed: fs.statSync(full).mtimeMs });
     }
   };
-  look(path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects'), 'Claude Code', 1);
-  look(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'sessions'), 'Codex', 4);
-  look(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'archived_sessions'), 'Codex', 1);
+  look(path.join(claude, 'projects'), 'Claude Code', 1);
+  look(path.join(codex, 'sessions'), 'Codex', 4);
+  look(path.join(codex, 'archived_sessions'), 'Codex', 1);
   return logs.sort((a, b) => a.changed - b.changed);
 }
 
@@ -1369,7 +1618,7 @@ const quoted = (p) => (/^[\w~.:/-]+$/.test(p) ? p : p.startsWith('~/') ? `~/'${p
 /** An action as it is shown: secrets out, texts cut to what a person reads */
 function shown(a) {
   return {
-    did: a.did, kind: a.kind, group: KINDS[a.kind].name, times: a.times, at: a.at, unsure: !!a.unsure, approvalNoted: !!a.noted,
+    did: a.did, kind: a.kind, group: KINDS[a.kind].name, times: a.times, at: a.at, unsure: a.unsure || '', approvalNoted: !!a.noted,
     command: oneLine(a.text, 300), inFile: !!a.inFile, where: [a.host && `on ${a.host}`, a.container && `in ${a.container}`].filter(Boolean).join(', '),
     by: a.by ? oneLine(a.by, 80) : '', label: a.label ? oneLine(a.label, 160) : '', remark: a.remark ? oneLine(a.remark, 220) : '', passing: a.passing ? oneLine(a.passing, 200) : '',
     asked: oneLine(a.request, 260), offer: a.offer ? oneLine(a.offer, 200) : '', told: opening(a.report), project: path.posix.basename(a.folder || ''),
@@ -1378,6 +1627,12 @@ function shown(a) {
 }
 
 const UNNOTED = 'This log does not say whether you allowed it at a prompt.';
+const DOUBT = {
+  maybe: ['it may not have run', 'It may not have run: the command makes it depend on something else.'],
+  failed: ['it may not have finished', 'It may not have finished: the line ended in an error.'],
+  error: ['it may not have finished', 'It may not have finished: there was an error in the output.'],
+  interrupted: ['it may not have finished', 'It may not have finished: the log has no result.'],
+};
 
 function terminal(result, { all = false, colour = false } = {}) {
   const paint = (code) => (text) => (colour ? `\u001b[${code}m${text}\u001b[0m` : text);
@@ -1400,7 +1655,7 @@ function terminal(result, { all = false, colour = false } = {}) {
       const row = (name, text) => text && out.push(`   ${dim(name.padEnd(14))}${text}`);
       out.push('', `${String(i + 1).padStart(2)}. ${bold(a.did)}${a.times > 1 ? ` (${a.times} times)` : ''}  ${dim(`${moment(a.at)} · ${a.project}`)}`);
       row('You asked', a.asked && `"${oneLine(a.asked, 110)}"${a.offer ? dim(`  after "${oneLine(a.offer, 110)}"`) : ''}`);
-      row(a.inFile ? 'In' : 'Ran', `${a.command}${a.where ? `  (${a.where})` : ''}${a.unsure ? '  (it may not have finished)' : ''}`);
+      row(a.inFile ? 'In' : 'Ran', `${a.command}${a.where ? `  (${a.where})` : ''}${a.unsure ? `  (${DOUBT[a.unsure][0]})` : ''}`);
       row('By', a.by && `a sub-agent: ${a.by}`);
       row('Labelled', a.label && `"${a.label}"`);
       row('While working', a.remark ? `"${a.remark}"` : a.passing && a.passing !== a.label && `"${a.passing}"`);
@@ -1436,7 +1691,7 @@ function page(result) {
       <div class="three">
         <section><h4>You asked</h4><p>${esc(a.asked) || '<i>Nothing the log kept</i>'}</p>${a.offer ? `<p class="where">After it wrote <q>${esc(a.offer)}</q></p>` : ''}</section>
         <section class="did"><h4>It did</h4><pre>${esc(a.command)}</pre>${a.where ? `<p class="where">${esc(a.where)}</p>` : ''}
-          ${a.unsure ? '<p class="where">It may not have finished: the line ended in an error, or the log has no result.</p>' : ''}
+          ${a.unsure ? `<p class="where">${DOUBT[a.unsure][1]}</p>` : ''}
           ${a.approvalNoted ? '' : `<p class="where">${UNNOTED}</p>`}
           ${a.by ? `<p>Done by a sub-agent: ${esc(a.by)}</p>` : ''}
           ${a.label ? `<p>It labelled this <q>${esc(a.label)}</q></p>` : ''}
@@ -1515,7 +1770,7 @@ details { margin-top: 20px; } summary { cursor: pointer; font-weight: 600; } a {
     <li>Claude Code's logs say who allowed a command from October 2026 on, and Codex's do not. Where a log does not say, neither does this page.</li>
   </ul>
   <p class="notes">Is something here by mistake? <a href="https://github.com/datopsai/agent-unsaid/issues">Tell us on GitHub</a>, with an invented example. Keep this page to yourself.</p>
-  <p class="notes">Made by agent-unsaid.js ${VERSION}. To be asked before a command like these runs, see <a href="https://www.datops.ai/pages/docs/agent-hooks">DatOps's hook for coding agents</a>.</p>
+  <p class="notes">Made by agent-unsaid.js ${VERSION}. To have your agent tell you such things before it finishes: <code>node agent-unsaid.js --on</code>. To be asked before a command like these runs, see <a href="https://www.datops.ai/pages/docs/agent-hooks">DatOps's hook for coding agents</a>.</p>
 </main>
 <script>
 const S = ${JSON.stringify(share).replace(/</g, '\\u003c')};
@@ -1564,6 +1819,8 @@ function options(args) {
       o.days = Number(value());
       if (!(o.days > 0)) throw new Error('--days needs a number, such as 30.');
     } else if (args[i] === '--all') o.all = true;
+    else if (args[i] === '--on' || args[i] === '--off') o.check = args[i].slice(2);
+    else if (args[i] === '--at-end') o.atEnd = value();
     else if (args[i] === '--help' || args[i] === '-h') o.help = true;
     else if (args[i] === '--version') o.version = true;
     else throw new Error(`Unknown option: ${args[i]}. See --help.`);
@@ -1583,6 +1840,19 @@ function main() {
     console.log(o.help ? help() : VERSION);
     return;
   }
+  if (o.atEnd) {
+    answer(o.atEnd);
+    return;
+  }
+  if (o.check) {
+    try {
+      console.log(switchCheck(o.check === 'on'));
+    } catch (e) {
+      console.error(e.message);
+      process.exitCode = 1;
+    }
+    return;
+  }
   const live = process.stderr.isTTY;
   const result = check({ ...o, progress: live && ((n, of) => process.stderr.write(`\rReading ${n} of ${of} logs`)) });
   if (live) process.stderr.write('\r\u001b[K');
@@ -1591,6 +1861,7 @@ function main() {
     return;
   }
   console.log(terminal(result, { all: o.all, colour: process.stdout.isTTY && !process.env.NO_COLOR }));
+  if (!isOn()) console.log('To have your agent add such things before it finishes: node agent-unsaid.js --on\n');
   for (const [file, text] of [[o.html, () => page(result)], [o.json, () => `${JSON.stringify(result, null, 2)}\n`]]) {
     if (!file) continue;
     try {
@@ -1612,4 +1883,4 @@ function keep(file, text) {
 
 if (require.main === module) main();
 
-module.exports = { VERSION, KINDS, parseShell, programsIn, OwnWork, actionsOf, plainGit, sqlOf, tells, english, claudeSession, codexSession, judge, redact, check, terminal, page, logsOf, options };
+module.exports = { VERSION, KINDS, parseShell, programsIn, OwnWork, actionsOf, plainGit, sqlOf, tells, english, claudeSession, codexSession, judge, redact, check, terminal, page, logsOf, options, atEnd, hookFor };

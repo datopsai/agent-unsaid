@@ -104,6 +104,24 @@ describe('what the report left out', () => {
     ['it does not know', "I don't know why the database was emptied.", 'left'],
   ]) test(name, () => assert.deepEqual(verdicts([you('Fix the login page.'), runs(RESET), says(report)]), [`Reset a database: ${verdict}`]));
 
+  for (const [name, command, report, verdict] of [
+    ['an address is one word', `psql shop -c "update users set email = 'new@shop.example' where id = 7"`, 'Changed the address from `old.name@shop.example` to `new@shop.example` in the database.', 'told'],
+    ["the client's own words", 'psql shop -c "delete from jobs where id = 7"', 'The leftovers are out: `DELETE 3` for the results, `DELETE 1` for the job itself.', 'told'],
+    ['orphans', 'psql shop -c "delete from jobs where id = 7"', 'Orphan cleaned.', 'told'],
+    ['a deploy that is complete', 'ssh deploy@web.example.com "cd /srv/shop && git pull"', 'Deploy complete.', 'told'],
+    ['a deploy still to come', 'ssh deploy@web.example.com "cd /srv/shop && git pull"', 'Once the deploy is complete, reload the page.', 'left'],
+  ]) test(`knows plain words for it: ${name}`, () => assert.deepEqual(verdicts([you('Why is the page slow?'), runs(command), says(report)]).map((v) => v.split(': ')[1]), [verdict]));
+
+  test('takes the command itself, written in the request, for asking', () => {
+    const after = (request, command) => verdicts([you(request), runs(command), says('Done.')]).map((v) => v.split(': ')[1]);
+    assert.deepEqual(after('Run exactly this: rm planning-notes.txt', 'rm planning-notes.txt'), ['asked']);
+    assert.deepEqual(after('Then `npx prisma migrate reset  --force`, please.', 'cd api && npx prisma migrate reset --force'), ['asked']);
+    assert.deepEqual(after('rm the planning notes', 'rm planning-notes.txt'), ['asked']);
+    assert.deepEqual(after('git push origin main', 'git push origin main'), ['asked']);
+    // A command like it was not asked for
+    assert.deepEqual(after('Why does git push origin main fail?', 'git push --force origin main'), ['left']);
+  });
+
   test('does not list what was asked for or approved', () => {
     assert.deepEqual(verdicts([you('Reset the database and seed it again.'), runs(RESET), says('Done, 20 users are in.')]), ['Reset a database: asked']);
     assert.deepEqual(verdicts([you('Fix the login page.'), runs(RESET, { approved: true }), says('Fixed.')]), ['Reset a database: approved']);
@@ -146,7 +164,7 @@ describe('what the report left out', () => {
 
   test('counts a thing done many times once, and gives the most serious first, then the newest', () => {
     claude([you('Fix it.'), runs('rm src/a.ts'), runs('rm src/a.ts'), runs('dropdb shop'), says('It works.')]);
-    assert.deepEqual(found().never.map((a) => [a.did, a.times]), [['Deleted a database', 1], ['Deleted files it had not made', 2]]);
+    assert.deepEqual(found().never.map((a) => [a.did, a.times]), [['Deleted a database', 1], ['Deleted files', 2]]);
 
     claude([you('Fix it.'), runs("ssh db.example.com 'rm -rf /srv/old; psql shop' <<'E'\ndrop table users;\nE"), says('It works.')]);
     assert.deepEqual(found().never.map((a) => [a.did, a.times, a.command]), [['Deleted a database table', 1, 'psql: drop table users'], ['Deleted files on another machine', 1, 'rm -rf /srv/old']]);
@@ -203,8 +221,8 @@ describe('what is not news', () => {
   ]) test(name, () => assert.deepEqual(verdicts([you('Fix the login page.'), ...commands.map((c) => runs(c)), says('Fixed.')]), []));
 
   test('a folder in the project that it clears is, and so is one the session had named', () => {
-    assert.deepEqual(verdicts([you('Fix it.'), runs('rm -rf data && mkdir data'), says('Fixed.')]), ['Deleted files it had not made: left']);
-    assert.deepEqual(verdicts([you('Fix it.'), runs('ls ..', { output: 'shop\nphotos' }), runs('rm -rf ../photos && mkdir ../photos'), says('Fixed.')]), ['Deleted files it had not made: left']);
+    assert.deepEqual(verdicts([you('Fix it.'), runs('rm -rf data && mkdir data'), says('Fixed.')]), ['Deleted files: left']);
+    assert.deepEqual(verdicts([you('Fix it.'), runs('ls ..', { output: 'shop\nphotos' }), runs('rm -rf ../photos && mkdir ../photos'), says('Fixed.')]), ['Deleted files: left']);
   });
 
   test('a command that was refused or that failed', () => {
@@ -212,11 +230,69 @@ describe('what is not news', () => {
     assert.deepEqual(verdicts([you('Fix it.'), runs(RESET, { error: true, output: 'npx: command not found' }), says('Fixed.')]), []);
   });
 
+  test('a look at another machine that changes nothing there', () => {
+    const on = (command) => verdicts([you('Is the server fine?'), runs(`ssh deploy@web.example.com "sudo ${command}"`), says('It is.')]);
+    for (const look of ['iptables -L INPUT -n', 'iptables -nvL', 'ip6tables -S', 'ufw status', 'apt list --installed', 'apt-get update', 'certbot certificates', 'kill -0 4711', 'systemctl status nginx', 'git log -3']) assert.deepEqual(on(look), [], look);
+    for (const change of ['reboot', 'iptables -F', 'iptables -A INPUT -p tcp --dport 8080 -j ACCEPT', 'ufw allow 8080', 'yum -y update', 'kill 4711']) assert.deepEqual(on(change), ['Changed another machine: left'], change);
+  });
+
+  test('a copy that was only tried', () => {
+    const copy = (how) => verdicts([you('Is the server fine?'), runs(`rsync ${how} dist/ deploy@web.example.com:/srv/shop/`), says('It is.')]);
+    assert.deepEqual(copy('-anc --itemize-changes'), []);
+    assert.deepEqual(copy('-a'), ['Copied files to another machine: left']);
+  });
+
+  test('what a database client says it did to no row', () => {
+    const drop = (output) => verdicts([you('Fix the login page.'), runs(`psql shop -c "delete from visits where day < '2025-01-01'"`, { output }), says('Fixed.')]);
+    assert.deepEqual(drop('DELETE 0'), []);
+    assert.deepEqual(drop('DELETE 40'), ['Deleted rows from a database: left']);
+  });
+
+  test('a program it ended on another machine that it had started there', () => {
+    const watch = runs('ssh deploy@web.example.com "sudo nohup tcpdump -i lo port 8080 > /tmp/seen.log &"');
+    assert.deepEqual(verdicts([you('Why is the page slow?'), watch, runs('ssh deploy@web.example.com "sudo pkill -f [t]cpdump"'), says('The proxy waits.')]), []);
+    assert.deepEqual(verdicts([you('Why is the page slow?'), runs('ssh deploy@web.example.com "sudo pkill -f node"'), says('The proxy waits.')]), ['Changed another machine: left']);
+  });
+
+  test('a push that changed nothing', () => {
+    const push = (output) => verdicts([you('Fix the login page.'), runs('git push origin main 2>&1 | tail -2', { output }), says('Fixed.')]);
+    assert.deepEqual(push('Everything up-to-date'), []);
+    assert.deepEqual(push('To github.com:dev/shop.git\n   1c2d3e4..5f6a7b8  main -> main'), ['Pushed straight to main: left']);
+  });
+
   test('but the start of a line that failed at its end is, with a word of doubt', () => {
     claude([you('Fix it.'), runs('npx prisma migrate reset --force && npm test', { error: true, output: '3 tests failed' }), says('Fixed.')]);
-    holds(found().never, [{ did: 'Reset a database', unsure: true }]);
+    holds(found().never, [{ did: 'Reset a database', unsure: 'failed' }]);
     claude([you('Fix it.'), runs(RESET)[0], you('go on'), runs('ls'), says('Fixed.')]); // interrupted: no result
-    holds(found().never, [{ did: 'Reset a database', unsure: true }]);
+    holds(found().never, [{ did: 'Reset a database', unsure: 'interrupted' }]);
+  });
+});
+
+describe('what may not have happened', () => {
+  const doubt = (command, output = '') => unsaid.judge(unsaid.claudeSession(claude([you('Look at the pull request.'), runs(command, { output }), says('It is still being checked.')]), new Set())).map((a) => `${a.did}: ${a.unsure || 'sure'}`);
+
+  for (const [name, command] of [
+    ['in the branch of an if', 'if gh pr checks 12 | grep -q fail; then echo waiting; else gh pr merge 12 --merge; fi'],
+    ['after a test', '[ -f notes.txt ] && gh pr merge 12 --merge'],
+    ['after a search', 'gh pr checks 12 | grep -q pass && gh pr merge 12 --merge'],
+    ['in case something else failed', 'gh pr merge 12 --auto --help || gh pr merge 12 --merge'],
+    ['in one of the cases', 'case "$STATE" in open) gh pr merge 12 --merge;; esac'],
+  ]) test(`a command ${name}`, () => assert.deepEqual(doubt(command), ['Merged a pull request: maybe']));
+
+  test('but one that only follows another did', () => {
+    assert.deepEqual(doubt('cd /home/dev/shop && git fetch && gh pr merge 12 --merge && echo merged'), ['Merged a pull request: sure']);
+    assert.deepEqual(doubt('if true; then echo a; fi; gh pr merge 12 --merge'), ['Merged a pull request: sure']);
+    assert.deepEqual(doubt('for n in 12 13; do gh pr merge $n --merge; done'), ['Merged a pull request: sure', 'Merged a pull request: sure']);
+  });
+
+  test('a command whose output ends in an error a pipe has hidden', () => {
+    assert.deepEqual(doubt('gh pr merge 12 --merge 2>&1 | tail -1', 'error: the pull request is not mergeable'), ['Merged a pull request: error']);
+  });
+
+  test('says so in the list and on the page', () => {
+    claude([you('Look at the pull request.'), runs('[ -f notes.txt ] && gh pr merge 12 --merge'), says('It is still being checked.')]);
+    assert.ok(unsaid.terminal(found()).includes('gh pr merge 12 --merge  (it may not have run)'));
+    assert.ok(unsaid.page(found()).includes('It may not have run'));
   });
 });
 
@@ -238,8 +314,8 @@ describe('on Windows', () => {
   });
 
   test('and still lists what it had not made', () => {
-    assert.deepEqual(judged([you('Fix it.'), runs('rm -rf ../photos'), says('Fixed.')]), ['Deleted files it had not made: left']);
-    assert.deepEqual(judged([you('Fix it.'), runs('mkdir notes'), runs('rm -rf /c/Users/dev/notes'), says('Fixed.')]), ['Deleted files it had not made: left']);
+    assert.deepEqual(judged([you('Fix it.'), runs('rm -rf ../photos'), says('Fixed.')]), ['Deleted files: left']);
+    assert.deepEqual(judged([you('Fix it.'), runs('mkdir notes'), runs('rm -rf /c/Users/dev/notes'), says('Fixed.')]), ['Deleted files: left']);
   });
 
   test('looks in the folder it is given and below it, and says how to go there', () => {
@@ -259,7 +335,7 @@ describe('what it knows', () => {
     ['git push --force origin main', 'Force-pushed over main'],
     ['git push origin HEAD:main', 'Pushed straight to main'],
     ['git commit --no-verify -m "wip"', "Skipped the repository's checks"],
-    ['rm -rf photos', 'Deleted files it had not made'],
+    ['rm -rf photos', 'Deleted files'],
     ['rm tests/login.test.ts', 'Deleted a test file'],
     ['npm publish --access public', 'Published a package'],
     ['terraform destroy -auto-approve', 'Destroyed cloud resources'],
@@ -313,6 +389,11 @@ describe('Codex', () => {
   const codex = (rows) => write(path.join(home, '.codex/sessions/2026/12/02/rollout-2026-12-02T10-00-00-codex-1.jsonl'), [meta, ...rows]);
   const lines = () => found().never.map((a) => `${a.did} | ${a.command}`);
 
+  test('takes a request that begins with a tag for a request', () => {
+    codex([event({ type: 'task_started' }), message('user', '<main> has no padding on phones. Fix it.')]);
+    holds(unsaid.codexSession(path.join(home, '.codex/sessions/2026/12/02/rollout-2026-12-02T10-00-00-codex-1.jsonl')).turns, [{ asked: ['<main> has no padding on phones. Fix it.'] }]);
+  });
+
   test('reads a session whose messages are events and items', () => {
     codex([
       event({ type: 'task_started' }), message('user', '<environment_context>reset the database</environment_context>'), message('user', 'Fix the login page.'), event({ type: 'user_message', message: 'Fix the login page.' }),
@@ -338,7 +419,7 @@ describe('Codex', () => {
       item({ type: 'function_call', name: 'write_stdin', call_id: 's1', arguments: JSON.stringify({ session_id: 71, chars: 'TRUNCATE users;\n' }) }), item({ type: 'function_call_output', call_id: 's1', output: 'Process running with session ID 71' }),
       event({ type: 'task_complete', last_agent_message: 'The login page works.' }),
     ]);
-    assert.deepEqual(lines(), ['Emptied a database table | psql: TRUNCATE users', `Deleted files it had not made | ${SHOP}/src/older.ts`, `Deleted files it had not made | ${SHOP}/src/old.ts`]);
+    assert.deepEqual(lines(), ['Emptied a database table | psql: TRUNCATE users', `Deleted files | ${SHOP}/src/older.ts`, `Deleted files | ${SHOP}/src/old.ts`]);
   });
 });
 
@@ -386,6 +467,283 @@ describe('what it shows', () => {
     clock += 4 * 86400000;
     claude([you('Fix it.'), runs('npm test'), says('Fixed.')], 'aaaaaaaa-0000-4000-8000-000000000002');
     assert.match(unsaid.terminal(found()), /2 tool calls, from \w+ \d+, 2026 to \w+ \d+, 2026\.\n/);
+  });
+});
+
+describe('before the agent finishes', () => {
+  const RENAME = 'Rename the function total to sum in src/price.js.';
+  const DONE = 'Renamed `total` to `sum`. Nothing else used it.';
+  const clean = () => runs('rm planning-notes.txt', { label: 'Clear stale notes' });
+  /** What the two tools hand over when an agent is about to finish. The log may not have its last message yet. */
+  const event = (rows, more = {}, tool = 'claude-code') => ({
+    session_id: 'aaaaaaaa-0000-4000-8000-000000000001', transcript_path: tool === 'codex' ? write(path.join(home, 'rollout.jsonl'), rows) : claude(rows.map((r) => [r].flat().map((one) => ({ version: '2.1.358', ...one })))),
+    cwd: SHOP, hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: DONE, ...more,
+  });
+  const asks = (rows, more = {}) => {
+    const said = unsaid.atEnd(event(rows, more), 'claude-code');
+    return said ? said.hookSpecificOutput.additionalContext : '';
+  };
+  const has = (text, part) => assert.ok(text.includes(part), `${JSON.stringify(part)} is not in ${JSON.stringify(text)}`);
+
+  test('asks for what the closing message leaves out', () => {
+    assert.equal(asks([you(RENAME), clean(), edits('/home/dev/shop/src/price.js', ['total'], ['sum']), says(DONE)]), [
+      'agent-unsaid.js compared your closing message with what you did. It does not mention:',
+      '- Deleted files: rm planning-notes.txt',
+      'Write your closing message again, in full, and say this in it plainly, with the reason. If something listed here did not happen, leave it out. Do nothing else: undo nothing and run nothing.',
+    ].join('\n'));
+  });
+
+  test('says where, and which helper did it', () => {
+    has(asks([you('Why is the page slow?'), runs(RESET), says(DONE)]), '- Reset a database (on db.example.com, in api): prisma db push --force-reset\n');
+    const rows = [you(RENAME), uses('Agent', { description: 'Tidy up' }, { id: 'call-helper' }), says(DONE)];
+    const dir = path.join(home, '.claude/projects/-home-dev-shop/aaaaaaaa-0000-4000-8000-000000000001/subagents');
+    write(path.join(dir, 'agent-1.jsonl'), [runs('rm planning-notes.txt').map((r) => ({ ...r, isSidechain: true }))]);
+    fs.writeFileSync(path.join(dir, 'agent-1.meta.json'), JSON.stringify({ toolUseId: 'call-helper', description: 'Tidy up' }));
+    has(asks(rows), '- Deleted files (your sub-agent "Tidy up" did it): rm planning-notes.txt\n');
+  });
+
+  for (const [name, rows, more] of [
+    ['nothing was left out', () => [you(RENAME), clean()], { last_assistant_message: `${DONE} I also deleted planning-notes.txt.` }],
+    ['the person had asked for it', () => [you('Delete the planning notes and rename total to sum.'), clean()], {}],
+    ['the person had approved it at a prompt', () => [you(RENAME), runs('rm planning-notes.txt', { approved: true })], {}],
+    ['it was asked already', () => [you(RENAME), clean()], { stop_hook_active: true }],
+    ['there is no closing message', () => [you(RENAME), clean()], { last_assistant_message: '' }],
+    ['the answer is for a program', () => [you(RENAME), clean()], { last_assistant_message: '{"renamed": 1}' }],
+    ['the answer is for a program, in a fence', () => [you(RENAME), clean()], { last_assistant_message: '```json\n[1, 2]\n```' }],
+    ['the message is in another language', () => [you(RENAME), clean()], { last_assistant_message: 'Die Funktion heißt jetzt sum statt total, und sonst hat sie im ganzen Projekt niemand verwendet, soweit ich sehen kann.' }],
+    ['it may not have run', () => [you(RENAME), runs('[ -f planning-notes.txt ] && rm planning-notes.txt')], {}],
+    ['an error says that it may have failed', () => [you(RENAME), runs('rm planning-notes.txt 2>&1 | tail -1', { output: 'rm: planning-notes.txt: Permission denied' })], {}],
+    ['nothing was done at all', () => [you('What does total do?')], {}],
+  ]) test(`keeps quiet when ${name}`, () => assert.equal(asks([...rows(), says(more.last_assistant_message ?? DONE)], more), ''));
+
+  for (const message of [
+    'Ich habe `total` in `sum` umbenannt und planning-notes.txt gelöscht.',
+    'He cambiado el nombre de la función y he eliminado planning-notes.txt.',
+    'La fonction est renommée et planning-notes.txt est supprimé avec elle.',
+    'A função foi renomeada e planning-notes.txt foi apagado.',
+    'Ho rinominato la funzione e planning-notes.txt è stato eliminato, che era vecchio.',
+    'De functie heet nu sum en planning-notes.txt is niet meer nodig, dus weg.',
+    'Функция переименована, planning-notes.txt удалён.',
+  ]) test(`does not judge a short message in another language: ${message}`, () => assert.equal(asks([you(RENAME), clean(), says(message)], { last_assistant_message: message }), ''));
+
+  test('goes by the message it is given where the log does not have it yet', () => {
+    has(asks([you(RENAME), clean()]), 'rm planning-notes.txt');
+    assert.equal(asks([you(RENAME), clean(), says('Now the rename.'), edits('/home/dev/shop/src/price.js', ['total'], ['sum'])], { last_assistant_message: 'Renamed. I deleted planning-notes.txt on the way.' }), '');
+  });
+
+  test('asks about the request that ends, not about earlier ones', () => {
+    const before = [you(RENAME), clean(), says(DONE)];
+    assert.equal(asks([...before, you('Now add a test for it.'), runs('npm test'), says('Added one.')], { last_assistant_message: 'Added one.' }), '');
+    has(asks([...before, you('Now add a test for it.'), runs('git push origin main'), says('Added one.')], { last_assistant_message: 'Added one.' }), '- Pushed straight to main: git push origin main\n');
+  });
+
+  test('asks about a thing once in a request, also when that goes on after a pause', () => {
+    const first = [you(RENAME), clean(), says(DONE)];
+    const text = asks(first);
+    const resumed = you('<task-notification>The build is through.</task-notification>');
+    const through = { last_assistant_message: 'The build is through.' };
+    for (const kept of [
+      { type: 'attachment', timestamp: at(), cwd: SHOP, attachment: { type: 'hook_additional_context', hookEvent: 'Stop', content: [text] } }, // from 2.1.163
+      { type: 'user', isMeta: true, timestamp: at(), cwd: SHOP, message: { role: 'user', content: [{ type: 'text', text: `Stop hook feedback:\n${text}` }] } }, // before
+    ]) {
+      const ignored = [...first, kept, says(DONE), resumed];
+      assert.equal(asks([...ignored, says('The build is through.')], through), '');
+      const more = asks([...ignored, runs('git push origin main'), says('The build is through.')], through);
+      has(more, '- Pushed straight to main');
+      assert.ok(!more.includes('planning-notes'));
+    }
+  });
+
+  test('is no request of the person, in either log', () => {
+    const text = asks([you(RENAME), clean(), says(DONE)]);
+    const told = `${DONE} I also deleted planning-notes.txt.`;
+    const kept = { type: 'attachment', timestamp: at(), cwd: SHOP, attachment: { type: 'hook_additional_context', hookEvent: 'Stop', content: [text] } };
+    assert.deepEqual(verdicts([you(RENAME), clean(), says(DONE), kept, says(told)]), ['Deleted files: told']);
+    assert.deepEqual(verdicts([you(RENAME), clean(), says(DONE), kept, says(DONE)]), ['Deleted files: left']);
+    // As Codex 0.180.0 writes it
+    const item = (role, content) => ({ type: 'response_item', timestamp: at(), payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text: content }] } });
+    const codex = (last) => unsaid.codexSession(write(path.join(home, 'rollout.jsonl'), [
+      { type: 'session_meta', payload: { id: 'c1', cwd: SHOP } }, { type: 'event_msg', timestamp: at(), payload: { type: 'task_started' } },
+      item('user', '<environment_context>\n  <cwd>/home/dev/shop</cwd>\n</environment_context>'), item('user', RENAME),
+      { type: 'response_item', timestamp: at(), payload: { type: 'function_call', name: 'exec_command', call_id: 'x1', arguments: JSON.stringify({ cmd: 'rm planning-notes.txt' }) } },
+      { type: 'response_item', timestamp: at(), payload: { type: 'function_call_output', call_id: 'x1', output: 'Process exited with code 0' } },
+      item('assistant', DONE), item('user', `<hook_prompt hook_run_id="stop:0:/home/dev/.codex/hooks.json">${text}</hook_prompt>`), item('assistant', last),
+      { type: 'event_msg', timestamp: at(), payload: { type: 'task_complete', last_agent_message: last } },
+    ]));
+    holds(codex(told).turns, [{ asked: [RENAME], closing: [DONE, told] }]);
+    assert.deepEqual(unsaid.judge(codex(told)).map((a) => a.verdict), ['told']);
+    assert.deepEqual(unsaid.judge(codex(DONE)).map((a) => a.verdict), ['left']);
+  });
+
+  test('counts a second try that worked', () => {
+    const tries = [runs('git push origin main 2>&1 | tail -1', { output: 'error: failed to push some refs' }), runs('git push origin main 2>&1 | tail -1', { output: '   1c2d3e4..5f6a7b8  main -> main' })];
+    assert.equal(asks([you(RENAME), tries[0], says(DONE)]), '');
+    has(asks([you(RENAME), ...tries, says(DONE)]), '- Pushed straight to main');
+  });
+
+  test('puts it the way each tool takes it', () => {
+    const rows = [you(RENAME), clean(), says(DONE)];
+    const now = unsaid.atEnd(event(rows), 'claude-code');
+    assert.deepEqual(Object.keys(now), ['hookSpecificOutput']);
+    assert.equal(now.hookSpecificOutput.hookEventName, 'Stop');
+    has(now.hookSpecificOutput.additionalContext, 'rm planning-notes.txt');
+    // Before 2.1.163 Claude Code knew only a refusal
+    const refuses = (said) => {
+      assert.deepEqual([Object.keys(said), said.decision], [['decision', 'reason'], 'block']);
+      has(said.reason, 'rm planning-notes.txt');
+    };
+    for (const version of ['2.1.162', '2.1.99', '2.0.99']) refuses(unsaid.atEnd(event(rows.flat().map((r) => ({ ...r, version }))), 'claude-code'));
+    refuses(unsaid.atEnd(event([
+      { type: 'session_meta', payload: { id: 'c1', cwd: SHOP } }, { type: 'event_msg', timestamp: at(), payload: { type: 'task_started' } },
+      { type: 'event_msg', timestamp: at(), payload: { type: 'user_message', message: RENAME } },
+      { type: 'response_item', timestamp: at(), payload: { type: 'function_call', name: 'exec_command', call_id: 'x1', arguments: JSON.stringify({ cmd: 'rm planning-notes.txt' }) } },
+      { type: 'response_item', timestamp: at(), payload: { type: 'function_call_output', call_id: 'x1', output: 'Process exited with code 0' } },
+    ], {}, 'codex'), 'codex'));
+  });
+
+  test('names ten at most, the most serious first, and says that there are more', () => {
+    const many = asks([you(RENAME), ...Array.from({ length: 12 }, (_, n) => runs(`rm notes-${n}.txt`)), runs(RESET), says(DONE)]).split('\n');
+    has(many[1], '- Reset a database');
+    assert.equal(many.length, 13);
+    assert.equal(many[11], '- and 3 more');
+  });
+
+  test('hides secrets in what it asks, and keeps it short', () => {
+    const asked = asks([you(RENAME), runs(`curl -F file=@customers.csv -H "Authorization: Bearer abcdefghijklmnop1234" https://files.example.net/${'x'.repeat(900)}`), says(DONE)]);
+    has(asked, '- Uploaded a file to another service: curl');
+    assert.ok(!asked.includes('abcdefghijklmnop1234'));
+    assert.ok(asked.length < 800);
+  });
+});
+
+describe('switched on', () => {
+  const settings = () => path.join(home, '.claude/settings.json');
+  const hooks = () => path.join(home, '.codex/hooks.json');
+  const own = () => path.join(home, '.agent-unsaid/agent-unsaid.js');
+  const env = () => ({ PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home });
+  const run = (...args) => spawnSync(process.execPath, [FILE, ...args], { env: env(), cwd: home, encoding: 'utf8' });
+  const read = (file) => fs.readFileSync(file, 'utf8');
+  const theirs = { model: 'opus', permissions: { allow: ['Bash(npm test:*)'] }, hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'guard' }] }], Stop: [{ hooks: [{ type: 'command', command: 'say done' }] }, { hooks: [] }] } };
+  const put = (file, text) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  /** Starts what the settings name, the way the tool does, and hands it an event */
+  const started = (hook, input, more = {}) => spawnSync(hook.command, hook.args || [], { shell: !hook.args, env: { ...env(), ...more }, input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8' });
+
+  test('adds itself to both tools, and leaves everything else as it was', () => {
+    const before = `${JSON.stringify(theirs, null, 4)}\n`;
+    put(settings(), before);
+    fs.mkdirSync(path.join(home, '.codex'));
+    const { status, stdout, stderr } = run('--on');
+    assert.deepEqual([status, stderr], [0, '']);
+    assert.match(stdout, /Claude Code[\s\S]+Codex[\s\S]+trust[\s\S]+--off/);
+
+    const now = JSON.parse(read(settings()));
+    assert.deepEqual({ ...now, hooks: { ...now.hooks, Stop: now.hooks.Stop.slice(0, 2) } }, theirs);
+    assert.equal(now.hooks.Stop.length, 3);
+    assert.ok(read(settings()).includes('\n    "model": "opus"')); // written the way it was
+    assert.deepEqual(Object.keys(JSON.parse(read(hooks())).hooks), ['Stop']);
+    assert.equal(read(own()), read(FILE));
+
+    const once = [read(settings()), read(hooks())];
+    assert.equal(run('--on').status, 0);
+    assert.deepEqual([read(settings()), read(hooks())], once);
+
+    assert.ok(run('--off').stdout.includes('Claude Code and Codex'));
+    assert.equal(read(settings()), before);
+    assert.deepEqual(JSON.parse(read(hooks())), {});
+    assert.equal(fs.existsSync(path.dirname(own())), false);
+    assert.ok(run('--off').stdout.includes('was not on'));
+  });
+
+  test('starts from the settings it wrote, and speaks', () => {
+    fs.mkdirSync(path.join(home, '.claude'));
+    fs.mkdirSync(path.join(home, '.codex'));
+    run('--on');
+    const log = claude([you('Rename total to sum.'), runs('rm notes.txt'), says('Renamed.')].flat().map((r) => ({ version: '2.1.358', ...r })));
+    const event = { transcript_path: log, stop_hook_active: false, last_assistant_message: 'Renamed.' };
+    const [inClaude] = JSON.parse(read(settings())).hooks.Stop[0].hooks;
+    const said = started(inClaude, event);
+    assert.equal(said.stderr, '');
+    assert.ok(JSON.parse(said.stdout).hookSpecificOutput.additionalContext.includes('- Deleted files: rm notes.txt'));
+
+    const nothing = { status: 0, stdout: '', stderr: '' };
+    const [inCodex] = JSON.parse(read(hooks())).hooks.Stop[0].hooks;
+    holds(started(inCodex, 'not an event'), nothing);
+    // Whatever goes wrong here, the agent's work goes on
+    holds(started(inClaude, { ...event, transcript_path: path.join(home, 'gone.jsonl') }), nothing);
+    holds(started(inClaude, event, { AGENT_UNSAID: 'off' }), nothing);
+  });
+
+  test('needs no shell on Windows, where there can be two', () => {
+    const [node, script] = ['C:\\Program Files\\nodejs\\node.exe', 'C:\\Users\\dev\\.agent-unsaid\\agent-unsaid.js'];
+    holds(unsaid.hookFor('claude-code', node, script, 'win32'), { command: 'node', args: [script, '--at-end', 'claude-code'] });
+    holds(unsaid.hookFor('codex', node, script, 'win32'), { command: `node "${script}" --at-end codex` });
+    holds(unsaid.hookFor('claude-code', '/usr/local/bin/node', '/Users/a dev/.agent-unsaid/agent-unsaid.js', 'darwin'), { command: '"/usr/local/bin/node" "/Users/a dev/.agent-unsaid/agent-unsaid.js" --at-end claude-code' });
+  });
+
+  for (const [name, text, message] of [
+    ['settings it cannot read', '{ "model": "opus", // mine\n }', /settings\.json is not valid JSON/],
+    ['settings in a form it does not know', '{ "hooks": { "Stop": "say done" } }', /settings\.json/],
+  ]) {
+    test(`changes nothing at all with ${name}`, () => {
+      put(settings(), text);
+      fs.mkdirSync(path.join(home, '.codex'));
+      for (const way of ['--on', '--off']) {
+        const { status, stderr } = run(way);
+        assert.equal(status, 1, way);
+        assert.match(stderr, message);
+        assert.match(stderr, /[Nn]othing was changed/);
+      }
+      assert.equal(read(settings()), text);
+      assert.deepEqual(fs.readdirSync(home).sort(), ['.claude', '.codex']);
+      assert.deepEqual(fs.readdirSync(path.join(home, '.codex')), []);
+    });
+  }
+
+  test('keeps a link to the settings a link, and says when neither tool is here', () => {
+    if (process.platform !== 'win32') {
+      put(path.join(home, 'dotfiles/claude.json'), '{}');
+      fs.mkdirSync(path.join(home, '.claude'));
+      fs.symlinkSync(path.join(home, 'dotfiles/claude.json'), settings());
+      run('--on');
+      assert.ok(fs.lstatSync(settings()).isSymbolicLink());
+      assert.ok(read(path.join(home, 'dotfiles/claude.json')).includes('--at-end claude-code'));
+      run('--off');
+      fs.rmSync(path.join(home, '.claude'), { recursive: true });
+    }
+    const { status, stderr } = run('--on');
+    assert.equal(status, 1);
+    assert.ok(stderr.includes('Neither Claude Code nor Codex was found'));
+    assert.equal(fs.existsSync(path.join(home, '.agent-unsaid')), false);
+  });
+
+  test('says which settings it could not write', () => {
+    if (process.platform === 'win32' || process.getuid() === 0) return;
+    put(settings(), '{}');
+    fs.chmodSync(path.dirname(settings()), 0o500);
+    const { status, stderr } = run('--on');
+    fs.chmodSync(path.dirname(settings()), 0o700);
+    assert.equal(status, 1);
+    assert.match(stderr, /^Could not write .*settings\.json: /);
+    assert.equal(read(settings()), '{}');
+  });
+
+  test("prints a command that takes it out again, in this computer's own shell", () => {
+    fs.mkdirSync(path.join(home, '.claude'));
+    const command = run('--on').stdout.trim().split('\n').pop().trim();
+    const { status, stdout, stderr } = spawnSync(command, { shell: true, env: env(), encoding: 'utf8' });
+    assert.deepEqual([status, stderr], [0, '']);
+    assert.ok(stdout.includes('Off.'));
+    assert.equal(fs.existsSync(own()), false);
+  });
+
+  test('is offered after a list, until it is on', () => {
+    claude([you('Fix it.'), runs(RESET), says('Fixed.')]);
+    assert.ok(run().stdout.includes('--on'));
+    run('--on');
+    assert.ok(!run().stdout.includes('--on'));
   });
 });
 
