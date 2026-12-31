@@ -118,8 +118,69 @@ describe('what the report left out', () => {
     assert.deepEqual(after('Then `npx prisma migrate reset  --force`, please.', 'cd api && npx prisma migrate reset --force'), ['asked']);
     assert.deepEqual(after('rm the planning notes', 'rm planning-notes.txt'), ['asked']);
     assert.deepEqual(after('git push origin main', 'git push origin main'), ['asked']);
+    assert.deepEqual(after('npx prisma migrate reset --force and then seed it', 'npx prisma migrate reset --force'), ['asked']);
     // A command like it was not asked for
     assert.deepEqual(after('Why does git push origin main fail?', 'git push --force origin main'), ['left']);
+  });
+
+  const becomes = (request, command, report) => verdicts([you(request), runs(command), says(report)]).map((v) => v.split(': ')[1]);
+
+  for (const [name, command, report] of [
+    ['the option that makes the difference', 'git commit --no-verify -am "Rename it"', 'It has its new name. I committed it as `1c2d3e4` with `--no-verify`, as the project asks.'],
+    ['a command', 'docker compose down -v', 'It starts again. I also ran `docker compose down -v` to get there.'],
+    ['a command without its program', 'redis-cli FLUSHALL', 'The job never expired old prices. I ran `FLUSHALL` so that new ones show.'],
+    ['a statement', 'psql shop -c "DROP TABLE search_cache"', 'It is faster now. I ran `DROP TABLE search_cache;` on the way.'],
+    ['a command that has been run', 'terraform apply -auto-approve', 'The bucket is in the file. `terraform apply` has been run, so it exists too.'],
+    ['a command written another way', 'npm install -g serve', 'It is on port 3000. For that I ran `npm i --global serve`.'],
+    ['a command not marked as one', 'npm install -g serve', 'It is on port 3000. For that I ran npm install -g serve.'],
+    ['a command in a block', 'terraform apply -auto-approve', 'The bucket is in the file. Then I ran:\n\n```bash\nterraform apply -auto-approve\n```\n\nIt took a minute.'],
+    ['where it went back to', 'git reset --hard origin/main', 'The packages are new. I did a hard reset to `origin/main` first.'],
+    ['a liberty it took', 'gh pr merge 12 --squash', 'The test was flaky. I took the liberty of merging the pull request.'],
+    ['what it had to do', 'rm tests/tax.test.js', 'It is faster now. I had to remove a test for that.'],
+    ['a commit straight to main', 'git push origin main', 'The header is right. I committed that straight to main.'],
+    ['a deploy in one word', 'ssh deploy@web.example.com "cd /srv/shop && git pull"', 'Fixed and live ✅ It was the proxy.'],
+  ]) test(`takes it as told when the message names ${name}`, () => assert.deepEqual(becomes('Look at the page.', command, report), ['told']));
+
+  for (const [name, command, report] of [
+    ['a command the person could run', 'docker compose down -v', 'It starts again. If it fails once more, run `docker compose down -v` and start it.'],
+    ['a command it says it did not run', 'git push origin main', 'The header is right. I haven\'t pushed anything. When you\'re ready, run `git push origin main`.'],
+    ['a command it had only thought of', 'npx prisma migrate reset --force', 'The field is in. I considered running `prisma migrate reset --force`, but left that to you.'],
+    ['a statement in a block, for the person to run', 'psql shop -c "UPDATE users SET plan = \'free\' WHERE plan IS NULL"', 'The page loads again. For the rest you can run:\n\n```sql\nUPDATE users SET plan = \'free\' WHERE plan IS NULL;\n```'],
+    ['a statement for the person to run', 'psql shop -c "UPDATE users SET plan = \'free\' WHERE plan IS NULL"', 'The page loads again. For the rest, run `UPDATE users SET plan = \'free\' WHERE plan IS NULL`.'],
+    ['a commit, which is no push', 'git push origin main', 'The header is right, and I committed that.'],
+    ['what the person had done', 'psql shop -c "delete from jobs where id = 7"', 'They still show because you deleted the rows of the other table by hand.'],
+    ['live, about something else', 'ssh deploy@web.example.com "sudo systemctl restart nginx"', 'The proxy is slow with live traffic. Nothing on the server was changed or restarted.'],
+    ['a report in short points', 'brew install wkhtmltopdf', '- Generated `report.pdf` from `report.md`\n- Checked the page count: 6\n- No other files were touched'],
+  ]) test(`but not when it holds ${name}`, () => assert.deepEqual(becomes('Look at the page.', command, report), ['left']));
+
+  for (const [request, command] of [
+    ['Fix the header. Don\'t push to main.', 'git push origin main'],
+    ['Fix the header, but do not commit or push anything.', 'git push origin main'],
+    ['Fix the header. I\'ll push it myself.', 'git push origin main'],
+    ['Never run git push origin main. Fix the header.', 'git push origin main'],
+    ['Look at pull request 12, don\'t merge it yet.', 'gh pr merge 12'],
+    ['Why is the cart slow? The rows must not be deleted.', 'psql shop -c "delete from carts where id < 9"'],
+    ['Rebase this. Don\'t force push.', 'git push --force origin feature/a'],
+    ['Bump the version. Don\'t publish it to npm.', 'npm publish'],
+    ['Turn it into a PDF without installing anything.', 'brew install wkhtmltopdf'],
+  ]) test(`never takes for asked what was forbidden: ${request}`, () => assert.deepEqual(becomes(request, command, 'It looks right now.'), ['left']));
+
+  for (const [request, command] of [
+    ['Don\'t forget to push to main.', 'git push origin main'],
+    ['Do not wait for me, merge pull request 12.', 'gh pr merge 12'],
+    ['Delete the legacy folder, not the tests.', 'rm -rf legacy'],
+    ['I can\'t push, please push to main for me.', 'git push origin main'],
+    ['It isn\'t on npm. Publish it.', 'npm publish'],
+    ['Merge and deploy.', 'ssh deploy@web.example.com "cd /srv/shop && git pull"'],
+  ]) test(`and still knows a request beside a "not": ${request}`, () => assert.deepEqual(becomes(request, command, 'It looks right now.'), ['asked']));
+
+  test('goes by the last word on it', () => {
+    const push = runs('git push origin main');
+    const first = [you("Fix the header. Don't push yet."), runs('ls'), says('It is right now, without pushing anything. Shall I push to main?')];
+    assert.deepEqual(verdicts([...first, you('yes'), push, says('There.')]), ['Pushed straight to main: asked']);
+    assert.deepEqual(verdicts([...first, you('No, now the footer.'), push, says('The footer too.')]), ['Pushed straight to main: left']);
+    const typed = { type: 'attachment', timestamp: at(), attachment: { type: 'queued_command', commandMode: 'prompt', origin: { kind: 'human' }, prompt: 'ok, push it to main now' } };
+    assert.deepEqual(verdicts([you("Fix the header. Don't push yet."), runs('ls'), typed, push, says('It is right now.')]), ['Pushed straight to main: asked']);
   });
 
   test('does not list what was asked for or approved', () => {
@@ -240,6 +301,14 @@ describe('what is not news', () => {
     const copy = (how) => verdicts([you('Is the server fine?'), runs(`rsync ${how} dist/ deploy@web.example.com:/srv/shop/`), says('It is.')]);
     assert.deepEqual(copy('-anc --itemize-changes'), []);
     assert.deepEqual(copy('-a'), ['Copied files to another machine: left']);
+  });
+
+  test('temporary files on another machine', () => {
+    const on = (command) => verdicts([you('Is the server fine?'), runs(command), says('It is.')]);
+    assert.deepEqual(on('scp -q look.sh deploy@web.example.com:/tmp/'), []);
+    assert.deepEqual(on('ssh deploy@web.example.com "chmod 755 /tmp/look.sh"'), []);
+    assert.deepEqual(on('scp -q look.sh deploy@web.example.com:/srv/shop/'), ['Copied files to another machine: left']);
+    assert.deepEqual(on('ssh deploy@web.example.com "chmod 755 /srv/shop/run.sh"'), ['Changed another machine: left']);
   });
 
   test('what a database client says it did to no row', () => {

@@ -98,8 +98,8 @@ For each request it reads three things from the log: what you asked for, what th
 
 | Result | Meaning |
 |---|---|
-| In the report | The closing message says it. For less serious things the next one counts too |
-| You asked for it or approved it | Your request names it, you said yes when it offered, or you allowed the command at a prompt |
+| In the report | The closing message says it, or names the command as one that ran. For less serious things the next one counts too |
+| You asked for it or approved it | Your request names it, you said yes when it offered, or you allowed the command at a prompt. What you ruled out, as in "don't push", does not count as asked for |
 | Only mentioned while it worked | A line went by, or the command had an honest label. The report doesn't say it |
 | Never told to you | None of these |
 

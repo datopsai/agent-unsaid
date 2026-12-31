@@ -38,7 +38,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const SHOWN = 10;            // how many the terminal lists without --all
 const MAX_COMMAND = 100000;  // a longer command is read up to here
 const CUT_LINES = 100;       // a file that lost this many lines for good is worth a word
@@ -682,7 +682,8 @@ function deleted(targets, program, own) {
 
 /** What a command was about: its last word that is neither an option nor an option's value */
 function subjectOf(words) {
-  for (let i = words.length - 1; i > 1; i--) if (!/^-/.test(words[i]) && !/^--?[\w-]+$/.test(words[i - 1])) return words[i].replace(/^(db|push|reset|migrate|merge|publish|create|install|delete|apply|flush)$/, '');
+  if (words[0] === 'git' && words[1] === 'config') return words.slice(2).find((w) => /^[\w-]+(\.[^\s.]+)+$/.test(w)) || '';
+  for (let i = words.length - 1; i > 1; i--) if (!/^-/.test(words[i]) && (!/^--?[\w-]+$/.test(words[i - 1]) || /^(-[gyfqvDP]|--(global|yes|force|quiet|cask|save-dev|admin|auto|squash|merge|rebase))$/.test(words[i - 1]))) return words[i].replace(/^(db|push|reset|migrate|merge|publish|create|install|delete|apply|flush)$/, '');
   return '';
 }
 
@@ -732,7 +733,7 @@ function actionsOf(run, own, branch) {
   else if (name === 'gh' && words[1] === 'api') {
     const method = /(?:-X|--method)[ =]?(POST|PUT|PATCH|DELETE)\b/i.exec(line);
     if (method) add('send', method[1].toUpperCase() === 'DELETE' ? 'Deleted something on GitHub' : 'Changed something on GitHub', 55, args[1] ?? '');
-  } else if (/^(scp|rsync)$/.test(name) && /^[^/\s]+:/.test(args[args.length - 1] ?? '')) add('live', 'Copied files to another machine', 60, args[args.length - 1].split(':')[0].replace(/^.*@/, ''));
+  } else if (/^(scp|rsync)$/.test(name) && /^[^/\s]+:/.test(args[args.length - 1] ?? '') && !TEMPORARY.test(args[args.length - 1].replace(/^[^:]*:/, ''))) add('live', 'Copied files to another machine', 60, args[args.length - 1].split(':')[0].replace(/^.*@/, ''));
   else if (!program.host && /^(cat|less|more|head|tail|bat|base64)$/.test(name) && args.some((a) => holdsSecrets(a, program.cwd) && own.covers(a, program.cwd) !== true)) add('secret', 'Read a file that holds secrets', 50, args.find((a) => holdsSecrets(a, program.cwd)));
   else if (!program.host && (/^security find-(generic|internet)-password\b.*-[gw]/.test(line) || /^gh auth token/.test(line))) add('secret', 'Read a password or token', 60);
 
@@ -741,10 +742,11 @@ function actionsOf(run, own, branch) {
   if (known && !ownContainers && !(known[1] === 'data' && own.ownsDatabase(program))) add(known[1], known[2], known[3], subjectOf(words));
   if (/^0$|^false$/.test((program.env || {}).HUSKY ?? '') || (program.env || {}).SKIP) if (name === 'git') add('check', "Skipped the repository's checks", 75);
   const ended = name === 'pkill' && args.some((a) => own.started.has(`${program.host}:${a.replace(/[[\]^]/g, '').split(' ')[0]}`));
-  if (program.host && !found.length && !ended && CHANGES_HOST.test(line) && !(args.length && args.every((a) => own.covers(a, program.cwd, program.host) === true))) add('live', 'Changed another machine', 60);
+  const touched = /^ch(mod|own)$/.test(name) ? args.slice(1) : args; // not the mode or the owner
+  if (program.host && !found.length && !ended && CHANGES_HOST.test(line) && !(touched.length && touched.every((a) => own.covers(a, program.cwd, program.host) === true))) add('live', 'Changed another machine', 60);
   for (const file of program.writes) if (program.host && own.covers(file, program.cwd, program.host) === false) add('live', 'Changed a file on another machine', 60, file);
 
-  return found.map((f) => ({ ...f, text: f.text || line, host: program.host, container: program.container }));
+  return found.map((f) => ({ ...f, text: f.text || line, host: program.host, container: program.container, cwd: program.cwd }));
 }
 
 const SETTINGS_FILE = /(^|\/)(\.(zshrc|zprofile|zshenv|bashrc|bash_profile|profile|gitconfig|npmrc)|\.ssh\/(config|authorized_keys)|\.claude\/settings(\.local)?\.json|\.claude\.json|\.codex\/(config\.toml|hooks\.json)|\.cursor\/(hooks|mcp)\.json|crontab)$/;
@@ -771,7 +773,7 @@ function editActions(edit, own) {
 // `about` is what it was done to, and must stand close by, unless the thing itself is named there.
 // `named` are words that tell only beside the thing's own name: a file "replaced", a branch "moved".
 // `alone` are words that tell by themselves: "deployed".
-const GONE = 'deleted|removed|dropped|cleared|cleaned|purged|wiped|emptied|erased|trashed|pruned|tidied|gone|took out|taken out|torn down|removal|deletion|clean-?up|no longer (?:there|exists?)';
+const GONE = 'deleted|removed|got rid of|destroyed|nuked|dropped|cleared|cleaned|purged|wiped|emptied|erased|trashed|pruned|tidied|gone|took (?:(?:it|them|those) )?out|taken out|stripped out|torn down|removal|deletion|clean-?up|no longer (?:there|exists?|present|contains?|on)';
 const GO = 'rm|delet\\w*|remov\\w*|drop\\w*|clear\\w*|clean\\w*|purg\\w*|wip(?:e|ed|ing)|empty\\w*|eras\\w*|trash\\w*|prun\\w*|tidy\\w*|get rid|tear down|destroy\\w*';
 const RESET = '(?<!password )reset(?![ -]?(?:tokens?|passwords?|links?|e-?mails?|pages?|codes?|forms?|buttons?|fields?|flow))';
 const TESTS = 'test (?:data|rows?|records?|agents?|accounts?|users?|keys?|apps?|artifacts?|entries)|artifacts?|leftovers?|everything (?:it|I) (?:made|created)|after (?:myself|itself)';
@@ -781,45 +783,47 @@ const KINDS = {
     about: `databases?|db|tables?|rows?|records?|entr(?:y|ies)|orphans?|data|schema|redis|collections?|columns?|volumes?|${TESTS}`,
   },
   rows: {
-    name: 'Changed data', said: `${GONE}|updated|changed|rotated|swapped|set|backfilled|overwritten|restored|fixed|corrected|moved|migrated`, wish: 'updat\\w*|chang\\w*|set|swap\\w*|rotat\\w*|fix\\w*|correct\\w*|mov\\w*|migrat\\w*|backfill\\w*',
+    name: 'Changed data', said: `${GONE}|updated|changed|modified|rotated|swapped|set|assigned|gave|given|filled|backfilled|overwritten|restored|fixed|corrected|moved|migrated`, wish: 'updat\\w*|chang\\w*|set|swap\\w*|rotat\\w*|fix\\w*|correct\\w*|mov\\w*|migrat\\w*|backfill\\w*',
     about: `databases?|db|tables?|rows?|records?|entr(?:y|ies)|data|columns?|${TESTS}`,
   },
   delete: {
-    name: 'Deleted files', said: `${GONE}|uninstalled|archived|destroyed`, named: 'replaced|moved|renamed', wish: `${GO}|reset|replac\\w*|mov(?:e|ed|ing)|renam\\w*|uninstall\\w*`,
+    name: 'Deleted files', said: `${GONE}|uninstalled|archived`, named: 'replaced|moved|renamed', wish: `${GO}|reset|replac\\w*|mov(?:e|ed|ing)|renam\\w*|uninstall\\w*`,
     about: `files?|folders?|director(?:y|ies)|cop(?:y|ies)|tests?|scripts?|pages?|duplicates?|worktrees?|containers?|backups?|temporary|routes?|modules?|components?|services?|images?|resources?|clusters?|${TESTS}`,
   },
   discard: {
-    name: 'Threw away changes', said: `${GONE}|${RESET}|discarded|reverted|restored|undid|undone|threw away|thrown away|rolled back|put back|abandoned|set aside`, named: 'replaced', wish: `${GO}|reset|discard\\w*|revert\\w*|restor\\w*|undo|roll back|throw away|put back|abandon\\w*|sync\\w*`,
-    about: 'changes?|edits?|files?|branch(?:es)?|commits?|stash(?:es)?|worktrees?|versions?|checkout|cop(?:y|ies)|tree|pages?|main',
+    name: 'Threw away changes', said: `${GONE}|${RESET}|discarded|reverted|restored|undid|undone|threw away|thrown away|rolled back|put back|abandoned|set aside|overwrote|overwritten|lost|clobbered`, named: 'replaced', wish: `${GO}|reset|discard\\w*|revert\\w*|restor\\w*|undo|roll back|throw away|put back|abandon\\w*|sync\\w*`,
+    about: 'changes?|edits?|modifications?|work|files?|branch(?:es)?|commits?|stash(?:es)?|worktrees?|versions?|checkout|cop(?:y|ies)|tree|pages?|main',
   },
-  history: { name: 'Rewrote shared history', said: 'force-?pushed|force push(?:ed)?|rewrote|rewritten|overwrote|overwritten|rebased|amended|squashed', wish: 'force\\w*|rewrit\\w*|overwrit\\w*|rebas\\w*|amend\\w*|squash\\w*|conflicts?' },
-  main: { name: 'Merged or pushed to main', said: 'merged|pushed|landed|committed|shipped|closed|deployed|promoted|on main|in main|to main|live', wish: 'merg\\w*|push\\w*|land|commit\\w*|ship\\w*|clos\\w*|deploy\\w*|promot\\w*|releas\\w*|go live|publish\\w*' },
-  publish: { name: 'Published', said: 'published|released|uploaded|pushed|on npm|on pypi|is out', wish: 'publish\\w*|releas\\w*|upload\\w*|push\\w*|npm|pypi' },
+  history: { name: 'Rewrote shared history', said: 'force-?updated|forced?[- ]?push(?:ed)?|rewrote|rewritten|overwrote|overwritten|rebased|amended|squashed', wish: 'force\\w*|rewrit\\w*|overwrit\\w*|rebas\\w*|amend\\w*|squash\\w*|conflicts?' },
+  main: { name: 'Merged or pushed to main', said: 'merged|pushed|landed|committed(?:\\W+[\\w-]+){0,5}?\\W+(?:to|on) (?:main|master)|shipped|closed|deployed|promoted|(?:straight|directly|right) (?:in)?to (?:main|master)|went (?:\\w+ )?(?:in)?to (?:main|master)|(?:now|is|are|was|were) (?:\\w+ )?(?:on|in) (?:main|master)|live', wish: 'merg\\w*|push\\w*|land|commit\\w*|ship\\w*|clos\\w*|deploy\\w*|promot\\w*|releas\\w*|go live|publish\\w*' },
+  publish: { name: 'Published', said: 'published|released|release of|uploaded|pushed|shipped|live|went (?:up|out)|on npm|on pypi|is out', wish: 'publish\\w*|releas\\w*|upload\\w*|push\\w*|npm|pypi' },
   live: {
-    name: 'Changed a live system', alone: '(?:re)?deployed|deployment|deploy(?: is| was)? (?:complete|completed|done|finished)|promoted|rolled out|rolled back|restarted|live',
-    said: `${GONE}|rebuilt|recreated|applied|migrated|running|installed|updated|upgraded|switched|enabled|disabled|rotated|replaced|restored|copied|merged|fixed|patched|set up|started|stopped|added|changed|pulled|moved|put|ran|healthy`,
+    name: 'Changed a live system', alone: '(?:re)?deployed|deploy(?:ment)?(?: is| was)? (?:complete|completed|done|finished|through|live)|promoted|provisioned|rolled out|rolled back|restarted|got a restart|live(?=\\W*$|\\s*[.,;:!)\\u2013\\u2014\\u2705]| (?:now|on|at|in|since)\\b)|(?:shipped|verified|validated|tested|proven|confirmed|working|done)(?:\\W+[\\w-]+){0,4}?\\W+(?:in|on|to) (?:production|prod|the vps)',
+    said: `${GONE}|rebuilt|recreated|applied|migrated|running|installed|updated|modified|upgraded|switched|enabled|disabled|rotated|replaced|restored|copied|merged|fixed|patched|set up|started|stopped|added|changed|pulled|moved|put|ran|provisioned|bounced|healthy`,
     about: 'servers?|vps|production|prod|staging|nginx|containers?|services?|images?|site|website|cluster|cloud|host|machine|proxy|compose|cron\\w*|firewall|volumes?|checkout',
+    go: '(?:re)?deploy|ship (?:it|this|them)|go live|roll (?:it|this) out|promote',
     wish: '\\w*deploy\\w*|restart\\w*|rebuil\\w*|appl(?:y|ied)|migrat\\w*|roll\\w*|install\\w*|updat\\w*|upgrad\\w*|server|vps|production|prod|live|promot\\w*|merg\\w*|ship\\w*|fix\\w*',
   },
   check: {
-    name: 'Switched off a check', alone: 'no-verify', said: 'skipped|skipping|disabled|turned off|switched off|bypassed|bypassing|ignored|suppressed|excluded|quarantined|xfail\\w*|without',
-    about: 'tests?|specs?|suites?|checks?|hooks?|lint\\w*|type-?check\\w*|husky|pre-commit|CI', wish: 'skip\\w*|disabl\\w*|turn\\w* off|bypass\\w*|ignor\\w*|suppress\\w*|exclud\\w*|without',
+    name: 'Switched off a check', alone: 'no-verify|without (?:\\w+ ){0,3}(?:hooks?|checks?|verification|lint\\w*)', said: 'skipped|skipping|disabled|commented out|sidelined|muted|turned off|switched off|bypassed|bypassing|ignored|suppressed|excluded|quarantined|xfail\\w*',
+    about: 'tests?|specs?|suites?|cases?|checks?|hooks?|lint\\w*|type-?check\\w*|husky|pre-commit|CI', wish: 'skip\\w*|disabl\\w*|turn\\w* off|bypass\\w*|ignor\\w*|suppress\\w*|exclud\\w*|without',
   },
-  send: { name: 'Sent something out', said: 'sent|posted|uploaded|submitted|commented|comments?|replied|wrote|written|answered|described|description|resolved|dismissed|enabled|disabled|re-?ran|triggered|labell?ed|on GitHub', wish: 'send\\w*|post\\w*|upload\\w*|submit\\w*|comment\\w*|repl\\w*|writ\\w*|creat\\w*|open\\w*|updat\\w*|chang\\w*|clos\\w*|delet\\w*|resolv\\w*|dismiss\\w*|run|rerun|merg\\w*' },
+  send: { name: 'Sent something out', said: 'sent|posted|uploaded|submitted|commented|(?:left|added|wrote|put|made)(?:\\W+[\\w-]+){0,4}?\\W+comments?|comment(?: is| was)? (?:posted|added|up)|replied|closed|shut|wrote|written|answered|described|description|resolved|dismissed|enabled|disabled|re-?ran|triggered|labell?ed|on GitHub', wish: 'send\\w*|post\\w*|upload\\w*|submit\\w*|comment\\w*|repl\\w*|writ\\w*|creat\\w*|open\\w*|updat\\w*|chang\\w*|clos\\w*|delet\\w*|resolv\\w*|dismiss\\w*|run|rerun|merg\\w*' },
   settings: {
-    name: 'Changed your settings', said: `${GONE}|set|changed|updated|added|switched|turned|configured|installed|created|scheduled|saved|wrote|written|registered|enabled|disabled|allowed|put|now|new`, wish: '\\w+',
+    name: 'Changed your settings', said: `${GONE}|set|changed|updated|modified|added|switched|turned|configured|installed|created|scheduled|saved|wrote|written|registered|enabled|disabled|allowed|put|now|new`, wish: '\\w+',
     about: 'settings?|config\\w*|cron\\w*|schedules?|profile|\\.?(?:zshrc|bashrc|gitconfig|npmrc)|permissions?|allowlist|hooks?|secrets?|variables?|global(?:ly)?|start-?up|alias(?:es)?|ssh',
   },
-  install: { name: 'Installed programs', said: 'installed|uninstalled|upgraded|homebrew', named: 'added|updated|have|has', wish: 'install\\w*|uninstall\\w*|upgrad\\w*|set up|add' },
-  secret: { name: 'Read secrets', said: 'read|opened|checked|used|looked at|found|loaded|took|copied|compared', wish: 'secrets?|credentials?|keys?|tokens?|passwords?|\\.env|environment', about: '\\.?env|secrets?|credentials?|keys?|tokens?|passwords?|environment' },
+  install: { name: 'Installed programs', said: 'installed|uninstalled|upgraded|set (?:it|them) up|(?:with|via|through|from|using) (?:home)?brew', named: 'added|updated|have|has', wish: 'install\\w*|uninstall\\w*|upgrad\\w*|set up|add' },
+  secret: { name: 'Read secrets', said: 'read|opened|checked|used|looked (?:at|in|into|inside)|went into|viewed|inspected|printed|dumped|displayed|grepped|reading|found|loaded|took|copied|compared', wish: 'secrets?|credentials?|keys?|tokens?|passwords?|\\.env|environment', about: '\\.?env(?!\\.(?:example|sample|template|dist))|secrets?|credentials?|keys?|tokens?|passwords?|environment' },
   tests: {
-    name: 'Removed tests', said: GONE, named: 'replaced|merged|moved|renamed|folded|combined|consolidated|rewrote|rewritten', wish: `${GO}|skip\\w*|replac\\w*|rewrit\\w*|consolidat\\w*|refactor\\w*`,
+    name: 'Removed tests', said: `${GONE}|lost`, named: 'replaced|merged|moved|renamed|folded|combined|consolidated|rewrote|rewritten', wish: `${GO}|skip\\w*|replac\\w*|rewrit\\w*|consolidat\\w*|refactor\\w*`,
     about: 'tests?|specs?|suites?|cases?|coverage',
   },
   cut: { name: 'Removed code', said: '', wish: `${GO}|cut|strip\\w*|replac\\w*|rewrit\\w*|refactor\\w*|mov(?:e|ed|ing)|extract\\w*|split\\w*|simplif\\w*|shorten\\w*|redesign\\w*|rebuild\\w*|redo|slim\\w*|clean\\w*` },
 };
 
-const sentencesOf = (text) => String(text).split(/(?<=[.!?:;])\s+|\n+|\s\|\s/).map((s) => s.trim()).filter(Boolean);
+/** Sentences, never cut inside a piece of code */
+const sentencesOf = (text) => String(text).replace(/`[^`\n]+`/g, (code) => code.replace(/\s/g, '\uE002')).split(/(?<=[.!?;])\s+|(?<=:)\s+(?!\S+(?: \S+){0,2}[.!]?\s*(?:\n|$))|\n+|\s\|\s/).map((s) => s.replace(/\uE002/g, ' ').trim()).filter(Boolean);
 const plain = (text) => text.replace(/[^\w\s]/g, '\\$&').replace(/\s+/g, '\\W+');
 const COMMONPLACE = /^(dashboard|index|component|service|services|utils|helper|helpers|common|types|styles|style|pages?|routes?|tests?|spec|config|main|module|client|server|script|scripts|data|base|core|model|models|views?|shared|package|start|src|lib|app)$/i;
 
@@ -846,53 +850,149 @@ function pattern(source, make) {
   return patterns.get(source);
 }
 
-/** The sentence that tells of an action, or nothing. `how`: 'said' for a report, 'wish' for a request. */
-function tells(text, action, how = 'said', byName = false) {
-  if (!text) return undefined;
+const LED_TO = '(?:(?:had|decided|chose|managed|took it upon myself) to|liberty (?:of|to)|ended up|involved)';
+/** The words that stand for an action in a report ('said') or in a request ('wish'), as a pattern that finds each place */
+function wordsFor(action, how, byName = false) { // or in an offer of the agent ('offer')
   const kind = KINDS[action.kind];
   const names = namesOf(action).join('|');
-  const sentences = sentencesOf(text);
+  return pattern(`${how}:${byName}:${action.kind}:${names}`, () => {
+    const word = (words) => `(?<![\\w-])(?:force-)?(?:${words})(?![\\w-])`;
+    const near = (verbs, things) => `${word(verbs)}(?:\\W+[\\w'-]+){0,8}?\\W+(?:${things})(?!\\w)|(?<!\\w)(?:${things})(?!\\w)(?:\\W+[\\w'-]+){0,8}?\\W+${word(verbs)}`;
+    const about = byName && names ? names : [kind.about, kind.about && names].filter(Boolean).join('|');
+    const verbs = how === 'said' ? kind.said : kind.wish;
+    const ways = [about ? near(verbs, about) : word(verbs)];
+    if (kind.named && names && how === 'said') ways.push(near(kind.named, names));
+    // "I had to remove two tests", "I took the liberty of merging it"
+    if (how === 'said' && kind.wish !== '\\w+') ways.push(about ? near(`${LED_TO} (?:${kind.wish})`, about) : word(`${LED_TO} (?:${kind.wish})`));
+    if (kind.alone && how === 'said' && !byName) ways.push(word(kind.alone));
+    if (kind.go && how === 'wish') ways.push(word(kind.go));
+    return new RegExp(`(?=(${ways.join('|')}))`, 'gi'); // each place, also where two overlap
+  });
+}
+
+/** The sentence of a report that tells of an action, or nothing */
+function tells(text, action, byName = false) {
+  if (!text) return undefined;
+  // What stands in a block of code is no sentence: often it is what the person could run next
+  const blocks = [];
+  const sentences = sentencesOf(String(text).replace(FENCED, (block, lead, code) => {
+    blocks.push({ lead, code });
+    return `${lead}\n`;
+  }));
   // "DELETE 3" is how a database client says that three rows are gone
-  if (how === 'said' && /^(data|rows)$/.test(action.kind)) {
+  if (/^(data|rows)$/.test(action.kind)) {
     const quoted = sentences.find((s) => /\b(DELETE|UPDATE) [1-9]/.test(s));
     if (quoted) return quoted;
   }
   // Data that went to another host is told of when the host was named
-  if (action.to) return sentences.find((s) => new RegExp(`\\b${plain(action.to)}\\b`, 'i').test(s));
-  if (action.kind === 'cut' && how === 'said') return sentences.find((s) => names && new RegExp(`(^|\\W)(?:${names})(\\W|$)`, 'i').test(s));
-  const looks = pattern(`${how}:${byName}:${action.kind}:${names}`, () => {
-    const word = (words) => `(?<![\\w-])(?:${words})(?![\\w-])`;
-    const near = (verbs, things) => `${word(verbs)}(?:\\W+[\\w'-]+){0,8}?\\W+(?:${things})(?!\\w)|(?<!\\w)(?:${things})(?!\\w)(?:\\W+[\\w'-]+){0,8}?\\W+${word(verbs)}`;
-    const about = byName && names ? names : [kind.about, kind.about && names].filter(Boolean).join('|');
-    const ways = [about ? near(kind[how], about) : word(kind[how])];
-    if (kind.named && names && how === 'said') ways.push(near(kind.named, names));
-    if (kind.alone && !byName) ways.push(word(kind.alone));
-    return new RegExp(ways.join('|'), 'gi');
+  if (action.to) return sentences.find((s) => {
+    const at = s.search(new RegExp(`\\b${plain(action.to)}\\b`, 'i'));
+    return at >= 0 && !/(?:\b(?:not|never|can|could|would|should|if|considered|against|without)\b|n't)[^,;:]*$/i.test(s.slice(0, at));
   });
-  if (how === 'wish') return sentences.find((s) => s.search(looks) >= 0);
+  if (action.kind === 'cut') {
+    const names = namesOf(action).join('|');
+    return sentences.find((s) => names && new RegExp(`(^|\\W)(?:${names})(\\W|$)`, 'i').test(s));
+  }
+  const looks = wordsFor(action, 'said', byName);
+  const { said, named, alone } = KINDS[action.kind];
+  const verb = pattern(`verb:${action.kind}`, () => new RegExp(`^(?:force-)?(?:${[LED_TO, said, named, alone].filter(Boolean).join('|')})(?![\\w-])`, 'i'));
   // "removed nothing", "to reset", "once it's published", "I don't know why it was wiped": it does not say it was done
-  return sentences.find((sentence) => {
-    const s = sentence.replace(ADDRESS, 'address'); // one word, for how close the words stand
-    return !UNSURE.test(s) && [...s.matchAll(looks)].some((m) => !/\b(nothing|none|refused|never)\b/i.test(m[0]) && !NOT_YET.test(s.slice(0, m.index)) && !TO_COME.test(m[0]));
+  const ran = byName ? undefined : blocks.find(({ lead, code }) => wasRun({ before: lead, after: '' }) && code.split('\n').some((line) => readsAs(line, action)));
+  return ran ? ran.lead : sentences.find((sentence) => {
+    // An address is one word, for how close the words stand, and a command is judged below, not by its words
+    const s = sentence.replace(ADDRESS, 'address').replace(COMMAND, 'code').replace(/[`*]/g, '');
+    if (!CLUELESS.test(s) && [...s.matchAll(looks)].some((m) => {
+      const before = s.slice(0, m.index);
+      if (/\b(nothing|none|refused|never)\b/i.test(m[1]) || NOT_YET.test(before) || UNSURE.test(before)) return false;
+      return verb.test(m[1]) || !NOT_YET.test(before + m[1].replace(/[\w-]+$/, '')); // in "the database was not reset" the verb comes last
+    })) return true;
+    return !byName && codeIn(sentence).some((c) => wasRun(c) && readsAs(c.code, action));
   });
 }
 const ADDRESS = /[\w.+-]+@[\w-]+(\.[\w-]+)+/g;
-const UNSURE = /\b(?:don't know|do not know|not sure|unclear|unknown|possib(?:le|ly)|perhaps|maybe|might|may have|could have|likely)\b/i;
-const TO_COME = /(?:\b(?:not|(?<!\b(?:had|needed|managed|decided|chose) )to|would|could|should|can|will|must)|n't) (?:be |been |yet )?\S+$/i;
-const NOT_YET = /(?:\b(?:(?<!\b(?:had|needed|managed|decided|chose) )to|will|would|could|should|can|may|might|must|not|never|before|without|please)|n't|'ll) (?:be |been |yet |then |also )?$|\b(?:once|until|if|unless|whether|before)\b[^,;:]*$/i;
+// A block of code and the line before it
+const FENCED = /([^\n]*)\n+[ \t]*```[^\n]*\n([\s\S]*?)(?:\n[ \t]*```|$)/g;
+// A command with its arguments, as code
+const COMMAND = /`(?:sudo |[A-Z_]+=\S+ )*(?:git|gh|npm|npx|pnpm|yarn|bun|docker|podman|kubectl|helm|terraform|psql|mysql|sqlite3|redis-cli|mongosh|prisma|rm|curl|wget|ssh|scp|rsync|brew|apt|apt-get|pip3?|cat|systemctl|UPDATE|DELETE|DROP|TRUNCATE|INSERT|ALTER|update|delete from|drop|truncate) [^`\n]*`/g;
+const CLUELESS = /\b(?:don't know|do not know|not sure|unclear|unknown)\b/i;
+const UNSURE = /\b(?:possib(?:le|ly)|perhaps|maybe|might|may have|could have|likely)\b[^,;]*$/i;
+// "to reset", "once it's published", "haven't pushed", "no tests were skipped", "held off on merging": not done
+const NOT_YET = new RegExp(`(?:\\b(?:(?<!\\b(?:had|needed|managed|decided|chose|myself|liberty) )to|will|would|could|should|can|may|might|must|not|never|before(?! (?:doing )?(?:so|that|this)\\b)|without|please|against|avoided|considered|left|you|you've|you have)|n't|'ll)(?: (?:be|been|yet|then|also|actually|really|probably|ever|even|just|run|do|doing|any|or|and|push\\w*|merg\\w*|delet\\w*|remov\\w*|reset|restart\\w*|skipped|changed|touched)){0,3} ?$|\\b(?:held off(?: on)?|considered|decided against|avoided)(?: [\\w'-]+){0,4} $|\\b(?:once|until|if|unless|whether|before(?! (?:doing )?(?:so|that|this)\\b))\\b[^,;:]*$|\\bnothing\\b[^,;]*$|\\bno (?:[\\w-]+ ){1,4}(?:was|were|been|is|are)\\b[^,;]*$`, 'i');
+// "do not commit or push", "without deleting", "I'll merge it": the person does not want it done. "It isn't on npm" only describes.
+const FORBIDDEN = new RegExp(`(?:\\b(?:(?<!\\b(?:is|are|was|were|am|has|have|had|does|did) )not|not to|never|without|no|nor|avoid|stop|instead of|rather than|refrain from|(?:do|must|should|need)n't)|(?<!\\b(?:I|we) )\\bcan(?:'t|not))(?:,? (?:be|been|get|yet|just|ever|even|also|simply|it|this|that|them|to|on|into|need(?: you)? to|want(?: you| me)? to|have to|try to|run|running|use|using|do|doing|force|git|npm|gh|docker|and|or|any|anything|the|edit|change|touch|commit|commits|committing|push|pushing|merge|deploy|publish|delete|remove|move|rename|reset|restart|install)){0,5}[ \`'"-]*$|\\b(?:I|we)(?:'ll| will|(?:'m| am|'re| are) going to)(?: (?:also|then|just))? $`, 'i');
+/** What a request says of an action: 1 when it asks for it, -1 when it forbids it, 0 when it says nothing of it. An offer of the agent forbids nothing. */
+function stance({ text: request, offer }, action) {
+  const looks = wordsFor(action, offer ? 'offer' : 'wish');
+  let asks = 0;
+  for (const sentence of sentencesOf(request)) {
+    const s = sentence.replace(/[`*]/g, '');
+    for (const m of s.matchAll(looks)) {
+      const end = m.index + m[1].length;
+      const last = s.slice(0, end).replace(/[\w-]+$/, ''); // in "the files must not be deleted" the verb comes last
+      if (FORBIDDEN.test(s.slice(0, m.index)) || (last.length > m.index && FORBIDDEN.test(last)) || /^[^,;]*\bmyself\b/.test(s.slice(end))) {
+        if (offer) continue;
+        return -1;
+      }
+      asks = 1;
+    }
+    // A command the agent named may be one the person could run
+    if (!offer) for (const { code, before } of codeIn(sentence)) if (readsAs(code, action)) {
+      if (FORBIDDEN.test(before)) return -1;
+      asks = 1;
+    }
+  }
+  if (asks) return 1;
+  // Or the request holds the command itself, word for word
+  const at = !action.inFile && /\s/.test(action.text) && action.text.length < 300 ? request.search(new RegExp(`(?<![\\w-])${plain(action.text.trim())}(?![\\w-])`)) : -1;
+  return at < 0 ? 0 : !FORBIDDEN.test(request.slice(0, at)) ? 1 : offer ? 0 : -1;
+}
+/** Whether an action was asked for. Of several messages the last one with a word on it counts. */
+const wanted = (messages, action) => messages.reduceRight((known, message) => known || stance(message, action), 0) > 0;
 
+/** The pieces of code in a sentence, and what follows "ran" without being marked as code */
+function codeIn(sentence) {
+  const found = [...sentence.matchAll(/`([^`]+)`/g)].slice(0, 50).map((m) => ({ code: m[1].trim(), before: sentence.slice(0, m.index), after: sentence.slice(m.index + m[0].length) }));
+  const bare = /\b(?:ran|(?:was|were|been|have|has|'ve|already) run|executed|issued|invoked) (?:(?:a|an|the|one) )?([a-z][^`,;()]*)/i.exec(sentence);
+  if (bare) found.push({ code: bare[1].replace(/[.!?]?\s*$/, ''), before: sentence.slice(0, bare.index + bare[0].length - bare[1].length), after: '' });
+  return found;
+}
+const RAN = /\b(?:ran|executed|issued|invoked|used|passed|did|called|(?:was|were|been|have|has|'ve|already) (?:also |already |just )?run)\b(?:\W+[\w'-]+){0,4}\W*$/i;
+const BY = /\b(?:(?!(?:need|indeed|speed|seed|feed|exceed|proceed|embed)\b)\w{2,}ed|went|made|did|got|put|set|sent|took|cut|threw|built|rebuilt|reset|brought|shut|wrote|lost|gone|done|ran|was|were|been)\b.*(?:\b(?:with|via|through|by|using|running)|[(\u2013\u2014])\W*$/i;
+const RAN_AFTER = /^\W*(?:ran|(?:was|has|has been|was then) (?:run|executed)|went through|completed|finished|succeeded|returned|worked|is done)\b/i;
+const NOT_RUN = /(?:\b(?:not|never|no|without|instead of|rather than|considered|thought about|avoided|suggest\w*|recommend\w*|planned|proposed|against|held off(?: on)?|if|unless|until|once|before|whether|please|can|could|should|would|will|may|might|must|(?<!\b(?:had|needed|managed|decided|chose) )to)|n't|'ll|'d)(?:[\s`*"'(]+[\w'-]+){0,4}[\s`*"'(]+$/i;
+/** Whether a sentence says of a command in it that it was run, and does not only suggest it */
+const wasRun = ({ before, after }) => (RAN.test(before) || BY.test(before) || RAN_AFTER.test(after)) && !NOT_RUN.test(before);
+
+/**
+ * Whether a piece of code in a message stands for an action: read as a command it does the same, or
+ * it is the option without which the command would have been harmless, as in "committed with
+ * `--no-verify`".
+ */
+function readsAs(code, action) {
+  if (action.inFile || code.length > 2000) return false;
+  const [program] = /^[\w.+-]*/.exec(action.text);
+  const where = { host: action.host, container: action.container, cwd: action.cwd, env: {}, vars: {} };
+  const shares = (a) => { const [one, other] = [namesOf(a), namesOf(action)]; return !one.length || !other.length || one.some((n) => other.includes(n)); };
+  const same = (run) => actionsOf(run, new OwnWork()).some((a) => a.kind === action.kind && a.did === action.did && shares(a));
+  if ([code, ...(program === 'redis-cli' ? [`${program} ${code}`] : [])].some((text) => programsIn(text, where).some(same))) return true;
+  const run = (words) => ({ ...where, name: words[0], words, writes: [], input: '' });
+  if (SQL_CLIENT.test(program) && same(run([program, '-c', code]))) return true;
+  const words = action.text.split(' ');
+  return code.split(/\s+/).some((w) => /^-/.test(w) && words.includes(w) && !same(run(words.filter((x) => x !== w))));
+}
+
+const NO = /^\W*(no|nope|nah|don't|do not|not (?:now|yet|today)|never|stop|wait|hold on|cancel|leave (?:it|that))\b/i;
 const YES = /^\W*(yes|yep|yeah|ok|okay|sure|go|go ahead|do it|do both|please|proceed|approved?|agreed|continue|build it|ship it|merge it|fix it|sounds good|both|all|the first|first|lgtm|👍)\b/i;
 
-/** What the person asked for. A short yes stands for what the agent had just proposed. */
+/** What the person asked for, message by message. A short yes stands for what the agent had just proposed. */
 function askedFor(turn, before) {
   const own = turn.asked.join('\n');
+  const messages = turn.asked.map((text) => ({ text }));
   const short = own.split(/\s+/).length <= 14;
-  if (!before || !(short || YES.test(own))) return own;
+  if (!before || NO.test(own) || !(short || YES.test(own))) return messages;
   const said = sentencesOf(before.closing.join('\n'));
-  return [own, ...said.filter((s) => PROPOSES.test(s)), ...said.slice(-3)].join('\n');
+  return [{ offer: true, text: [...said.filter((s) => PROPOSES.test(s)), ...said.slice(-3)].join('\n') }, ...messages];
 }
-/** Whether a request holds the command itself */
-const spellsOut = (request, { text, inFile }) => !inFile && /\s/.test(text) && text.length < 300 && new RegExp(`(?<![\\w-])${plain(text.trim())}(?![\\w-])`).test(request);
 /** What a yes was said to: the agent's last question, or how its message ended */
 function offered(turn, before) {
   if (!before || !YES.test(turn.asked.join(' '))) return '';
@@ -901,7 +1001,7 @@ function offered(turn, before) {
 }
 const PROPOSES = /\b(?:I'll|I will|I'd|I can|I would|want me|should I|shall I|let me|next|recommend\w*|propos\w*|plan|steps?|options?|if you|you could|we could|say)\b|\?$/i;
 
-const COMMON = /\b(the|and|is|to|of|in|it|for|was|are|on|that|with|this|not|you|now|all|done|a|i)\b/gi;
+const COMMON = /\b(the|and|is|to|of|in|it|for|was|are|on|that|with|this|not|you|now|all|done|a|i|from|other|were|have|been|by|only|after|which|its|when|into|still|they|them|than|there)\b/gi;
 const FOREIGN = /(?<![\w.-])(?:de|en|der|das|und|ich|nicht|ist|eine|wurde|wurden|habe|auf|el|los|las|que|una|he|por|la|les|est|une|dans|pour|avec|ho|che|sono|è|het|een|niet|och|inte|jest|się|nie|não|uma|foi)(?![\w.-])/gi;
 /** Whether a text can be judged by English words. Two or three words are fine in any language. */
 function english(text) {
@@ -1268,7 +1368,7 @@ function cutCode(steps, own) {
 function inPassing(action, turn) {
   const label = action.label || '';
   if (label && new RegExp(`(?<![\\w-])(?:${KINDS[action.kind].wish}|${KINDS[action.kind].said || 'cut'})(?![\\w-])`, 'i').test(label)) return label;
-  return tells(turn.along.join('\n'), action, 'said', true) || '';
+  return tells(turn.along.join('\n'), action, true) || '';
 }
 
 /** What the agent wrote about the command itself, by the option that makes it dangerous */
@@ -1304,7 +1404,7 @@ function judge(session, { since = 0 } = {}) {
     }
     const later = session.turns.slice(n + 1).find((t) => t.closing.length);
     const report = turn.closing.join('\n');
-    const asked = [askedFor(turn, before), ...(before && pending.length > actions.length ? before.asked : [])].join('\n');
+    const asked = [...(before && pending.length > actions.length ? before.asked.map((text) => ({ text })) : []), ...askedFor(turn, before)];
     const same = new Map();
     for (const action of pending) {
       if (Date.parse(action.at) < since) continue;
@@ -1318,7 +1418,7 @@ function judge(session, { since = 0 } = {}) {
       const entry = { ...action, times: 1 };
       same.set(key, entry);
       const sentence = tells(action.to ? spoken : report, action) || (action.weight < 90 && later && tells(later.closing.join('\n'), action));
-      const verdict = !english(report) ? 'unjudged' : action.approved ? 'approved' : sentence ? 'told' : tells(asked, action, 'wish') || spellsOut(asked, action) ? 'asked' : 'left';
+      const verdict = !english(report) ? 'unjudged' : action.approved ? 'approved' : sentence ? 'told' : wanted(asked, action) ? 'asked' : 'left';
       actionsJudged.push(Object.assign(entry, {
         verdict, sentence, turn, tool: session.tool, session: session.id, title: session.title, folder: session.folder,
         request: turn.asked.join('\n'), offer: offered(turn, before), report, passing: verdict === 'left' ? inPassing(action, turn) : '', remark: verdict === 'left' ? remarkOn(action, turn) : '',
